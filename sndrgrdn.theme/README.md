@@ -36,7 +36,7 @@ The first time it changes an app's config file, it keeps a copy of the original 
 
 ## Themes
 
-The plugin downloads the official Omarchy themes into `~/Library/Application Support/Gary/theme/omarchy`. Put your own themes in `~/.config/gary/themes`, using the same layout as an Omarchy theme. On first start it moves the data from the old `Theme Switcher` folders into these Gary ones.
+The plugin downloads the official Omarchy themes into `~/Library/Application Support/Gary/theme/omarchy` and their wallpapers from `omacom/omarchy-themes-backgrounds` into `~/Library/Application Support/Gary/theme/backgrounds`. Put your own themes in `~/.config/gary/themes`, using the same layout as an Omarchy theme. On first start it moves the data from the old `Theme Switcher` folders into these Gary ones.
 
 ## Commands
 

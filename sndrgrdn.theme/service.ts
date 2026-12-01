@@ -42,6 +42,7 @@ function makePaths(home: string) {
   return {
     support,
     omarchy: `${support}/omarchy`,
+    backgrounds: `${support}/backgrounds`,
     officialThemes: `${support}/omarchy/themes`,
     userThemes: `${home}/.config/gary/themes`,
     current: `${support}/current`,
@@ -307,18 +308,19 @@ const Library = {
     Palettes.resolve(palette, lightMode);
 
     const backgrounds: Record<string, string> = {};
-    for (const { directory } of directories) {
-      for (const entry of list(`${directory}/backgrounds`) ?? []) {
-        const dot = entry.name.lastIndexOf(".");
-        if (dot > 0 && Library.imageExtensions.has(entry.name.slice(dot + 1).toLowerCase())) {
-          backgrounds[entry.name] = `${directory}/backgrounds/${entry.name}`;
-        }
-      }
-    }
+    Library.addBackgrounds(`${paths.backgrounds}/${id}`, backgrounds);
+    for (const { directory } of directories) Library.addBackgrounds(`${directory}/backgrounds`, backgrounds);
     return {
       id, name: Library.displayName(id), files, palette, mode: palette.mode === "light" ? "light" : "dark",
       backgrounds: Object.keys(backgrounds).sort().map((name) => backgrounds[name]),
     };
+  },
+
+  addBackgrounds(directory: string, into: Record<string, string>) {
+    for (const entry of list(directory) ?? []) {
+      const dot = entry.name.lastIndexOf(".");
+      if (dot > 0 && Library.imageExtensions.has(entry.name.slice(dot + 1).toLowerCase())) into[entry.name] = `${directory}/${entry.name}`;
+    }
   },
 
   displayName(id: string) {
@@ -340,6 +342,7 @@ const Library = {
 };
 
 const omarchy = "https://github.com/omacom/omarchy.git";
+const omarchyBackgrounds = "https://github.com/omacom/omarchy-themes-backgrounds.git";
 
 const syncLibrary = Effect.fn("Theme.syncLibrary")(function* () {
   if (exists(`${paths.omarchy}/.git`)) {
@@ -353,6 +356,28 @@ const syncLibrary = Effect.fn("Theme.syncLibrary")(function* () {
     yield* run("git", ["clone", "--depth", "1", "--filter=blob:none", "--sparse", omarchy, staging]);
     yield* run("git", ["-C", staging, "sparse-checkout", "set", "themes"]);
     yield* run("mv", [staging, paths.omarchy]);
+  }
+  yield* syncBackgrounds().pipe(Effect.catch((error) => log(`backgrounds failed: ${error.message}`)));
+});
+
+const runLong = Effect.fn("Theme.runLong")(function* (command: string, args: string[]) {
+  const executable = yield* which(command);
+  if (!executable) return yield* new ThemeError({ message: `${command} not found` });
+  yield* lifted.spawn([executable, ...args]).pipe(Stream.runDrain);
+});
+
+const syncBackgrounds = Effect.fn("Theme.syncBackgrounds")(function* () {
+  if (exists(`${paths.backgrounds}/.git`)) {
+    yield* Effect.ignore(run("git", ["-C", paths.backgrounds, "remote", "set-url", "origin", omarchyBackgrounds]));
+    yield* runLong("git", ["-C", paths.backgrounds, "fetch", "--depth", "1", "origin", "HEAD"]);
+    yield* runLong("git", ["-C", paths.backgrounds, "reset", "--hard", "FETCH_HEAD"]);
+  } else {
+    const staging = `${paths.support}/backgrounds.clone`;
+    yield* mkdir(paths.support);
+    yield* remove(staging);
+    yield* runLong("git", ["clone", "--depth", "1", omarchyBackgrounds, staging]);
+    yield* remove(paths.backgrounds);
+    yield* run("mv", [staging, paths.backgrounds]);
   }
 });
 
@@ -938,6 +963,12 @@ const start = Effect.gen(function* () {
   const printenv = yield* exec(["/usr/bin/printenv", "HOME"]);
   yield* initialize(printenv.stdout.trim());
   if (!themes.length) yield* detach(update());
+  if (themes.length && !exists(`${paths.backgrounds}/.git`)) {
+    yield* detach(syncBackgrounds().pipe(
+      Effect.tap(() => Effect.sync(() => reload())),
+      Effect.catch((error) => log(`backgrounds failed: ${error.message}`)),
+    ));
+  }
   syncPalette(read(paths.state));
   const current = State.load().theme;
   const theme = current ? themes.find((each) => each.id === current) ?? Library.theme(current) : null;
