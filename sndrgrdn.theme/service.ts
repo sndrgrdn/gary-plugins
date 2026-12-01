@@ -1035,7 +1035,7 @@ export default {
       return background(direction === "next" ? 1 : -1);
     }),
     update: () => whenStarted(update()),
-    helium: (...words: string[]) => whenStarted(heliumCommand(words[0] ?? "status", paths.support, lifetime)),
+    helium: (...words: string[]) => whenStarted(heliumCommand(words[0] ?? "status", lifetime)),
     picker: () => whenReady(() => {
       host.show();
       Effect.runFork(reloadSoon);

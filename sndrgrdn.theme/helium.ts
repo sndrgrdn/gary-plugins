@@ -5,7 +5,7 @@ type HeliumStatus = { helper: "current" | "missing" | "outdated"; ready: boolean
 
 export class HeliumError extends Schema.TaggedError<HeliumError>()("HeliumError", { message: Schema.String }) {}
 
-const { exec, log, mkdir, readFile, remove, writeFile } = lifted;
+const { exec, log, readFile } = lifted;
 
 const bundle = "net.imput.helium";
 const helper = "/Library/PrivilegedHelperTools/com.sndrgrdn.gary.helium";
@@ -64,22 +64,25 @@ function heliumReport(status: HeliumStatus): HeliumStatus & { message: string } 
   return { ...status, message: `Run \`${setup}\` to repair the Helium helper.` };
 }
 
-const heliumSetup = Effect.fn("Helium.setup")(function* (staging: string) {
+const heliumSetup = Effect.fn("Helium.setup")(function* () {
   const text = read("helium-helper.sh");
   if (text === null) return yield* new HeliumError({ message: "The plugin is missing helium-helper.sh" });
   const user = (yield* exec(["/usr/bin/id", "-un"])).stdout.trim();
   if (!/^[A-Za-z0-9._-]+$/.test(user)) return yield* new HeliumError({ message: `Cannot set up the Helium helper for the user "${user}"` });
-  yield* remove(staging);
-  yield* mkdir(staging);
-  yield* writeFile(`${staging}/gary.helium`, text);
-  yield* writeFile(`${staging}/gary-helium`, `${user} ALL=(root) NOPASSWD: ${helper}\n`);
   yield* adminShell([
     "set -eu",
-    `/usr/sbin/visudo -cqf '${staging}/gary-helium'`,
+    'dir=$(/usr/bin/mktemp -d /tmp/gary-helium.XXXXXX)',
+    'trap \'/bin/rm -rf "$dir"\' EXIT',
+    'cat > "$dir/helper" <<\'GARY_HELIUM_HELPER\'',
+    text.trimEnd(),
+    "GARY_HELIUM_HELPER",
+    'cat > "$dir/sudoers" <<\'GARY_HELIUM_SUDOERS\'',
+    `${user} ALL=(root) NOPASSWD: ${helper}`,
+    "GARY_HELIUM_SUDOERS",
+    '/usr/sbin/visudo -cqf "$dir/sudoers"',
     "/usr/bin/install -d -m 755 -o root -g wheel /Library/PrivilegedHelperTools",
-    `/usr/bin/install -m 755 -o root -g wheel '${staging}/gary.helium' '${helper}'`,
-    `/usr/bin/install -m 440 -o root -g wheel '${staging}/gary-helium' '${sudoers}'`,
-    `/bin/rm -rf '${staging}'`,
+    `/usr/bin/install -m 755 -o root -g wheel "$dir/helper" '${helper}'`,
+    `/usr/bin/install -m 440 -o root -g wheel "$dir/sudoers" '${sudoers}'`,
   ].join("\n"));
 });
 
@@ -97,12 +100,12 @@ const heliumRemove = Effect.fn("Helium.remove")(function* () {
 
 let busy = false;
 
-export const heliumCommand = Effect.fn("Helium.command")(function* (word: string, staging: string, lifetime: Scope.Scope) {
+export const heliumCommand = Effect.fn("Helium.command")(function* (word: string, lifetime: Scope.Scope) {
   if (word !== "status" && word !== "setup" && word !== "remove") return { message: "usage: helium [status | setup | remove]" };
   if (word === "status") return heliumReport(yield* heliumStatus());
   if (busy) return { message: "Helium is already changing. Approve the password prompt." };
   busy = true;
-  yield* Effect.asVoid(Effect.forkIn((word === "setup" ? heliumSetup(staging) : heliumRemove()).pipe(
+  yield* Effect.asVoid(Effect.forkIn((word === "setup" ? heliumSetup() : heliumRemove()).pipe(
     Effect.tap(() => Effect.flatMap(heliumStatus(), (status) => log(`helium ${word}: ${heliumReport(status).message}`))),
     Effect.catch((error) => log(`helium ${word} failed: ${error.message}`)),
     Effect.ensuring(Effect.sync(() => { busy = false; })),
