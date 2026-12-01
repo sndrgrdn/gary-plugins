@@ -1,5 +1,6 @@
 import { Effect, Exit, Option, Schema, Scope, Semaphore, Stream, host as lifted, topic } from "gary:effect";
 import type { HostError } from "gary:effect";
+import { HeliumError, heliumCommand, heliumTarget } from "./helium";
 
 type Palette = Record<string, string>;
 type Mode = "light" | "dark";
@@ -8,7 +9,7 @@ type ThemeState = { backgrounds: Record<string, number>; theme?: string };
 type TargetResult = { message?: string; status: "applied" | "skipped" | "failed"; target: string };
 type ApplyReport = { background?: string; results: TargetResult[]; theme: string };
 type Applied = { theme: Theme; background: string | null; notes: string[] };
-type Failed = ThemeError | HostError;
+type Failed = ThemeError | HeliumError | HostError;
 type Target = { name: string; installed: Effect.Effect<boolean, HostError>; apply(applied: Applied): Effect.Effect<void, Failed> };
 
 class ThemeError extends Schema.TaggedError<ThemeError>()("ThemeError", { message: Schema.String }) {}
@@ -37,19 +38,19 @@ const previews: Record<string, string> = {};
 const failedInstalls = new Set<string>();
 
 function makePaths(home: string) {
-  const support = `${home}/Library/Application Support/Theme Switcher`;
+  const support = `${home}/Library/Application Support/Gary/theme`;
   return {
     support,
     omarchy: `${support}/omarchy`,
     officialThemes: `${support}/omarchy/themes`,
-    userThemes: `${home}/.config/theme-switcher/themes`,
+    userThemes: `${home}/.config/gary/themes`,
     current: `${support}/current`,
     next: `${support}/next`,
     state: `${support}/state.json`,
     backups: `${support}/backups`,
     log: `${support}/apply.log`,
     palette: `${home}/.config/gary/palette.toml`,
-    previews: `${home}/Library/Caches/sndrgrdn.theme/previews`,
+    previews: `${home}/Library/Caches/Gary/theme/previews`,
   };
 }
 
@@ -338,15 +339,18 @@ const Library = {
   },
 };
 
+const omarchy = "https://github.com/omacom/omarchy.git";
+
 const syncLibrary = Effect.fn("Theme.syncLibrary")(function* () {
   if (exists(`${paths.omarchy}/.git`)) {
+    yield* Effect.ignore(run("git", ["-C", paths.omarchy, "remote", "set-url", "origin", omarchy]));
     yield* run("git", ["-C", paths.omarchy, "fetch", "--depth", "1", "--filter=blob:none", "origin", "HEAD"]);
     yield* run("git", ["-C", paths.omarchy, "reset", "--hard", "FETCH_HEAD"]);
   } else {
     const staging = `${paths.support}/omarchy.clone`;
     yield* mkdir(paths.support);
     yield* remove(staging);
-    yield* run("git", ["clone", "--depth", "1", "--filter=blob:none", "--sparse", "https://github.com/basecamp/omarchy.git", staging]);
+    yield* run("git", ["clone", "--depth", "1", "--filter=blob:none", "--sparse", omarchy, staging]);
     yield* run("git", ["-C", staging, "sparse-checkout", "set", "themes"]);
     yield* run("mv", [staging, paths.omarchy]);
   }
@@ -427,12 +431,33 @@ function copyCurrent(name: string, path: string) {
   return readFile(currentFile(name)).pipe(Effect.flatMap((text) => write(text, path)));
 }
 
-const heliumBundle = "net.imput.helium";
-const heliumHelper = "/Library/PrivilegedHelperTools/garden.sander.theme-switcher.helium";
-
-function jxa(script: string) {
-  return exec(["/usr/bin/osascript", "-l", "JavaScript", "-e", script]);
+function barAlpha(theme: Theme): number | null {
+  const path = theme.files["shell.toml"];
+  const text = path ? read(path) : null;
+  if (!text) return null;
+  let section = "";
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const header = line.match(/^\[([A-Za-z0-9_-]+)\]\s*(?:#.*)?$/);
+    if (header) {
+      section = header[1];
+      continue;
+    }
+    if (section !== "bar") continue;
+    const equals = line.indexOf("=");
+    if (equals < 0) continue;
+    if (line.slice(0, equals).trim() !== "background-alpha") continue;
+    const value = Number(line.slice(equals + 1).replace(/#.*$/, "").trim().replace(/^["']|["']$/g, ""));
+    if (Number.isFinite(value)) return Math.min(1, Math.max(0, value));
+  }
+  return null;
 }
+
+const applyBarAlpha = Effect.fn("Theme.applyBarAlpha")(function* (alpha: number) {
+  if (!(yield* onPath("gary"))) return;
+  yield* run("gary", ["applyTheme", JSON.stringify({ bar: { "background-alpha": alpha } })]);
+});
 
 const targets: Target[] = [
   {
@@ -587,44 +612,15 @@ const targets: Target[] = [
       yield* detach(Effect.delay(signal("WINCH", "hunk"), "1 second"));
     }),
   },
+  heliumTarget,
   {
-    name: "Helium",
-    installed: Effect.map(
-      jxa(`ObjC.import("AppKit"); var url = $.NSWorkspace.sharedWorkspace.URLForApplicationWithBundleIdentifier("${heliumBundle}"); url.isNil() ? "" : url.path.js`),
-      (found) => found.status === 0 && found.stdout.trim() !== "",
-    ),
-    apply: Effect.fn("Theme.helium")(function* ({ theme }: Applied) {
-      const sudoers = list("/etc/sudoers.d")?.some((entry) => entry.name === "theme-switcher-helium") ?? false;
-      const installed = read(heliumHelper);
-      if (!sudoers || installed === null) return yield* new ThemeError({ message: "Run theme-switcher helium setup to let Theme Switcher colour Helium" });
-      if (installed !== (yield* readFile("helium-helper.sh"))) {
-        return yield* new ThemeError({ message: "Run theme-switcher helium setup again to update the Helium helper" });
-      }
-      yield* run("sudo", ["-n", heliumHelper, heliumColor(theme)]);
-      const running = yield* jxa(`ObjC.import("AppKit");
-        ObjC.bindFunction("_CFPreferencesManagementStatusChangedForDomains", ["void", ["id"]]);
-        $._CFPreferencesManagementStatusChangedForDomains($(["${heliumBundle}"]));
-        var apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier("${heliumBundle}"), out = [];
-        for (var i = 0; i < apps.count; i++) { var url = apps.objectAtIndex(i).executableURL; if (!url.isNil()) out.push(url.path.js); }
-        out.join("\\n")`);
-      for (const executable of running.stdout.split("\n").filter(Boolean)) {
-        yield* Effect.ignore(run(executable, ["--refresh-platform-policy", "--no-startup-window"]));
-      }
+    name: "Gary bar",
+    installed: onPath("gary"),
+    apply: Effect.fn("Theme.garyBar")(function* ({ theme }: Applied) {
+      yield* applyBarAlpha(barAlpha(theme) ?? 1);
     }),
   },
 ];
-
-function heliumColor(theme: Theme) {
-  const file = theme.files["chromium.theme"] && read(theme.files["chromium.theme"]);
-  if (file != null) {
-    const channels = file.split(",").map((each) => each.trim());
-    if (channels.length === 3 && channels.every((each) => /^[+-]?\d+$/.test(each))) {
-      return "#" + channels.map((each) => (Number(each) >>> 0).toString(16).padStart(2, "0")).join("");
-    }
-  }
-  const background = theme.palette.background;
-  return background && Palettes.isHex(background) ? background.toLowerCase() : "#1c2027";
-}
 
 function cursorTarget(): Target {
   const settings = () => `${home}/Library/Application Support/Cursor/User/settings.json`;
@@ -909,9 +905,23 @@ function background(step: number): Gary.Json {
   return Effect.runSync(showBackground(step).pipe(Effect.catch((error) => Effect.succeed({ error: error.message }))));
 }
 
+const move = Effect.fn("Theme.move")(function* (from: string, to: string) {
+  if (exists(to) || !exists(from)) return;
+  yield* mkdir(dirname(to));
+  const result = yield* exec(["/bin/mv", from, to]);
+  yield* log(result.status === 0 ? `moved ${from} to ${to}` : `could not move ${from}: ${result.stderr.trim()}`);
+});
+
+const migrate = Effect.fn("Theme.migrate")(function* () {
+  yield* move(`${home}/Library/Application Support/Theme Switcher`, paths.support);
+  yield* move(`${home}/.config/theme-switcher/themes`, paths.userThemes);
+  yield* move(`${home}/Library/Caches/sndrgrdn.theme/previews`, paths.previews);
+});
+
 const initialize = Effect.fn("Theme.initialize")(function* (path: string) {
   home = path;
   paths = makePaths(home);
+  yield* migrate();
   searchPath = [
     "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", `${home}/.local/bin`, `${home}/.hunk/bin`,
     `${home}/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS`,
@@ -929,6 +939,14 @@ const start = Effect.gen(function* () {
   yield* initialize(printenv.stdout.trim());
   if (!themes.length) yield* detach(update());
   syncPalette(read(paths.state));
+  const current = State.load().theme;
+  const theme = current ? themes.find((each) => each.id === current) ?? Library.theme(current) : null;
+  const alpha = theme ? barAlpha(theme) : null;
+  if (theme && alpha !== null && alpha !== 1) {
+    yield* detach(Effect.delay(applyBarAlpha(alpha), "1 second").pipe(
+      Effect.catch((error) => log(`bar opacity failed: ${error.message}`)),
+    ));
+  }
   yield* Effect.sync(() =>
     host.watchFile(paths.state, (text) => {
       syncPalette(text);
@@ -986,6 +1004,7 @@ export default {
       return background(direction === "next" ? 1 : -1);
     }),
     update: () => whenStarted(update()),
+    helium: (...words: string[]) => whenStarted(heliumCommand(words[0] ?? "status", paths.support, lifetime)),
     picker: () => whenReady(() => {
       host.show();
       Effect.runFork(reloadSoon);

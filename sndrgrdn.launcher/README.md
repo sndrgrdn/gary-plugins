@@ -1,6 +1,6 @@
 # Launcher
 
-Opens apps and System Settings panes, and works out calculations, from a picker, like [Walker](https://github.com/abenz1267/walker) in [Omarchy](https://github.com/basecamp/omarchy).
+Opens apps and System Settings panes, and works out calculations, from a picker, like [Walker](https://github.com/abenz1267/walker) in [Omarchy](https://github.com/omacom/omarchy).
 
 ![Launcher over the Solitude wallpaper: a search field with "mu" typed, Music selected, and the Mouse and Menu Bar settings panes and Audio MIDI Setup below it](screenshot.png)
 

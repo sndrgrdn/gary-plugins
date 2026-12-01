@@ -32,7 +32,7 @@ The plugin has three parts. A service checks the three agents at once and publis
 
 ## Credits
 
-The layout and the Claude, Codex and Grok marks in `assets` come from the agents panel of [Omarchy](https://github.com/basecamp/omarchy), under Omarchy's MIT License.
+The layout and the Claude, Codex and Grok marks in `assets` come from the agents panel of [Omarchy](https://github.com/omacom/omarchy), under Omarchy's MIT License.
 
 ## Install
 

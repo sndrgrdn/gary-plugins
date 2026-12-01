@@ -1,6 +1,6 @@
 # Theme
 
-Switches between the [Omarchy](https://github.com/basecamp/omarchy) themes with a picker, and applies the chosen theme to Gary, the wallpaper, and your apps. It is the Gary version of [theme-switcher](https://github.com/sndrgrdn/theme-switcher).
+Switches between the [Omarchy](https://github.com/omacom/omarchy) themes with a picker, and applies the chosen theme to Gary, the wallpaper, and your apps. It is the Gary version of [theme-switcher](https://github.com/sndrgrdn/theme-switcher).
 
 ![Theme picker over the Solitude wallpaper: the Solitude preview in the middle, the other themes as narrow slices on both sides, and its name below](screenshot.png)
 
@@ -20,6 +20,7 @@ Applying a theme updates each of these that is installed:
 - macOS light or dark mode
 - the wallpaper on every display; it is put back when a workspace switch changes it
 - Gary's palette, `~/.config/gary/palette.toml`, so the bar and every plugin follow it
+- Gary's bar opacity, from the theme's `shell.toml` `[bar] background-alpha`, unless `~/.config/gary/theme.json` sets `bar.background-alpha` itself, which wins
 - dinky
 - Rex
 - pi
@@ -31,11 +32,11 @@ Applying a theme updates each of these that is installed:
 - Helium
 - Cursor
 
-The first time it changes an app's config file, it keeps a copy of the original in `~/Library/Application Support/Theme Switcher/backups`. It writes what it did to `apply.log` in the same folder.
+The first time it changes an app's config file, it keeps a copy of the original in `~/Library/Application Support/Gary/theme/backups`. It writes what it did to `apply.log` in the same folder.
 
 ## Themes
 
-The plugin downloads the official Omarchy themes into `~/Library/Application Support/Theme Switcher/omarchy`. Put your own themes in `~/.config/theme-switcher/themes`, using the same layout as an Omarchy theme.
+The plugin downloads the official Omarchy themes into `~/Library/Application Support/Gary/theme/omarchy`. Put your own themes in `~/.config/gary/themes`, using the same layout as an Omarchy theme. On first start it moves the data from the old `Theme Switcher` folders into these Gary ones.
 
 ## Commands
 
@@ -46,11 +47,14 @@ gary call sndrgrdn.theme set tokyo-night       # apply a theme
 gary call sndrgrdn.theme background previous   # or next
 gary call sndrgrdn.theme update                # download the latest Omarchy themes
 gary call sndrgrdn.theme picker                # open the picker
+gary call sndrgrdn.theme helium setup          # install the privileged helper for Helium
+gary call sndrgrdn.theme helium status         # check the helper
+gary call sndrgrdn.theme helium remove         # remove the helper
 ```
 
 ## Setup
 
-Helium needs a privileged helper to set its colors. Install it with `theme-switcher helium setup`. Every other app needs no setup.
+Helium needs a privileged helper to set its colors. Install it with `gary call sndrgrdn.theme helium setup`, which asks for your password once. `helium status` checks it and `helium remove` deletes it. The helper is `/Library/PrivilegedHelperTools/com.sndrgrdn.gary.helium` with its rule in `/etc/sudoers.d/gary-helium`. Every other app needs no setup.
 
 Name a Nerd Font `icon` in `~/.config/gary/theme.json`. The picker's search icon is one of its glyphs:
 
