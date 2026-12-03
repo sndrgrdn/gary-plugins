@@ -17,12 +17,19 @@ const tickHeight = thickness * 3;
 const meterGap = 20;
 const valueWidth = 48;
 const grey = "mix(foreground, #000000, 0.35)";
+const toggleHeight = 32;
+const switchWidth = 28;
+const switchHeight = 16;
+
+let choosing = false;
 
 function percent(value: number) {
   return Math.round(Math.min(100, Math.max(0, value)));
 }
 
 function caption(providers: readonly Provider[]) {
+  if (choosing) return "Choose which agents to track";
+  if (providers.length === 0) return "No agents tracked";
   const failed = providers.find((provider) => provider.problem);
   if (failed?.problem && providers.every((provider) => provider.problem)) return failed.problem.message;
   const latest = Math.max(0, ...providers.map((provider) => provider.fetchedAt ?? 0));
@@ -100,7 +107,7 @@ function Section({ provider, theme, now }: { provider: Provider; theme: Theme; n
       {problem?.kind === "signed-out" && (
         <text key="problem" height={captionHeight} padding={[0, spacing.item]} fontSize={11} color="bad" tooltip={problem.message}>Sign-in required</text>
       )}
-      {problem?.kind === "unavailable" && (
+      {(problem?.kind === "unavailable" || problem?.kind === "rate-limited") && (
         <text key="problem" height={captionHeight} padding={[0, spacing.item]} fontSize={11} color="dim">{problem.message}</text>
       )}
       {provider.windows.map((window) => <WindowRow window={window} provider={provider} spacing={spacing} now={now} />)}
@@ -111,15 +118,68 @@ function Section({ provider, theme, now }: { provider: Provider; theme: Theme; n
   );
 }
 
+function HeroButton({ name, glyph, tip, radius, active }: { name: string; glyph: string; tip: string; radius: number; active?: boolean }) {
+  return (
+    <text
+      key={name}
+      action={name}
+      tooltip={tip}
+      width={buttonSize}
+      height={buttonSize}
+      align="center"
+      radius={radius}
+      fontSize={16}
+      color={active ? "accent" : grey}
+      background={`alpha(${grey}, 0.12)`}
+      hovered={{ color: "accent", border: { color: "accent" } }}
+    >
+      {glyph}
+    </text>
+  );
+}
+
+function Toggle({ provider, theme }: { provider: Provider; theme: Theme }) {
+  const { spacing, radius } = theme;
+  return (
+    <row
+      key={provider.id}
+      action={`toggle:${provider.id}`}
+      height={toggleHeight}
+      width={width - 2 * spacing.item}
+      padding={[0, spacing.item]}
+      gap={spacing.item}
+      radius={Math.max(0, radius.surface - spacing.item)}
+      hovered={{ background: "hover" }}
+    >
+      <image key="mark" path={`assets/${provider.id}.svg`} width={markSize} height={markSize} color={provider.enabled ? "foreground" : "dim"} />
+      <text key="name" color={provider.enabled ? "foreground" : "dim"}>{provider.name}</text>
+      <spacer />
+      <stack key="switch" width={switchWidth} height={switchHeight}>
+        <row key="track" width={switchWidth} height={switchHeight} radius={switchHeight / 2} background={provider.enabled ? "foreground" : "selected"} />
+        <row
+          key="knob"
+          x={provider.enabled ? switchWidth - switchHeight + 2 : 2}
+          y={2}
+          width={switchHeight - 4}
+          height={switchHeight - 4}
+          radius={(switchHeight - 4) / 2}
+          background={provider.enabled ? "background" : "dim"}
+        />
+      </stack>
+    </row>
+  );
+}
+
 export default {
   surface: { attach: true, anchors: { top: true, right: true }, margins: { top: 4, right: 4 } },
 
-  effect: Effect.all([Effect.ignore(host.call("refresh")), Stream.runDrain(Stream.tick("1 minute"))], { concurrency: "unbounded", discard: true }),
+  effect: Effect.all([Effect.ignore(host.call("refreshIfStale")), Stream.runDrain(Stream.tick("1 minute"))], { concurrency: "unbounded", discard: true }),
 
   render(state) {
     const { theme } = state;
     const { spacing, radius } = theme;
-    const providers = state["sndrgrdn.agents"]?.providers ?? [];
+    const all = state["sndrgrdn.agents"]?.providers ?? [];
+    const providers = all.filter((provider) => provider.enabled);
     const now = Date.now();
     return (
       <column width={width} padding={[spacing.item, spacing.item, spacing.section, spacing.item]} gap={spacing.section}>
@@ -130,23 +190,18 @@ export default {
             <text key="caption" fontSize={11} color="dim">{caption(providers)}</text>
           </column>
           <spacer />
-          <text
-            key="refresh"
-            action="refresh"
-            tooltip="Refresh"
-            width={buttonSize}
-            height={buttonSize}
-            align="center"
-            radius={radius.control}
-            fontSize={16}
-            color={grey}
-            background={`alpha(${grey}, 0.12)`}
-            hovered={{ color: "accent", border: { color: "accent" } }}
-          >
-            {"\u{F0450}"}
-          </text>
+          <row key="buttons" gap={spacing.item}>
+            <HeroButton name="choose" glyph={"\u{F0493}"} tip={choosing ? "Done" : "Choose agents"} radius={radius.control} active={choosing} />
+            <HeroButton name="refresh" glyph={"\u{F0450}"} tip="Refresh" radius={radius.control} />
+          </row>
         </row>
-        {providers.flatMap((provider) => [
+        {choosing && <Divider name="divider-choose" theme={theme} />}
+        {choosing && (
+          <column key="choose" gap={0}>
+            {all.map((provider) => <Toggle provider={provider} theme={theme} />)}
+          </column>
+        )}
+        {!choosing && providers.flatMap((provider) => [
           <Divider name={`divider-${provider.id}`} theme={theme} />,
           <Section provider={provider} theme={theme} now={now} />,
         ])}
@@ -156,5 +211,7 @@ export default {
 
   onAction(action) {
     if (action === "refresh") return Effect.ignore(host.call("refresh"));
+    if (action === "choose") return Effect.sync(() => void (choosing = !choosing));
+    if (action.startsWith("toggle:")) return Effect.ignore(host.call("toggle", action.slice("toggle:".length)));
   },
 } satisfies Gary.Menu;

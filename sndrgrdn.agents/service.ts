@@ -1,16 +1,20 @@
 import { Effect, Option, Schema, Stream, fetch, host, topic } from "gary:effect";
-import type { Problem, Provider, ProviderId, Window } from "./topic";
+import { providerIds, type Problem, type Provider, type ProviderId, type Window } from "./topic";
 import {
   ClaudeCredentials,
   ClaudeUsage,
   GrokAuth,
   GrokBilling,
   OAuthToken,
+  OpenCodeCredential,
+  OpenCodeGoUsage,
   OpenIdConfiguration,
   capitalize,
+  clock,
   claudeWindows,
   codexReply,
   codexWindows,
+  openCodeGoWindows,
   periodLabel,
   time,
 } from "./usage";
@@ -20,6 +24,11 @@ type Collector = { id: ProviderId; name: string; collect: Effect.Effect<Usage, P
 
 const signedOut = (message: string): Problem => ({ kind: "signed-out", message });
 const unavailable = (message: string): Problem => ({ kind: "unavailable", message });
+const rateLimitBackoff = 5 * 60_000;
+const rateLimited = (): Problem => {
+  const retryAt = Date.now() + rateLimitBackoff;
+  return { kind: "rate-limited", message: `Rate limited, retrying at ${clock(retryAt)}`, retryAt };
+};
 
 const claudeSignIn = "Run `claude auth login`";
 const claudeKeychainItem = "Claude Code-credentials";
@@ -33,6 +42,9 @@ const grokSignIn = "Run `grok login`";
 const grokAuthFile = "~/.grok/auth.json";
 const grokLock = "~/.grok/auth.json.lock";
 const expiryMargin = 60_000;
+const openCodeSignIn = "Run `opencode`, then /connect and sign in to OpenCode";
+const openCodeAuthFile = "~/.local/share/opencode/auth.json";
+const openCodeScript = `db="\${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db"; [ -f "$db" ] || exit 3; exec sqlite3 -readonly -noheader "$db" "select value from credential where integration_id = 'opencode' and active = 1 order by time_updated desc limit 1"`;
 const codexMessages = [
   { id: 1, method: "initialize", params: { clientInfo: { name: "gary-agents", version: "1" } } },
   { method: "initialized", params: {} },
@@ -44,6 +56,7 @@ const expired = (expiresAt: number) => expiresAt <= Date.now() + expiryMargin;
 
 const request = Effect.fn("Agents.request")(function* (url: string, options: Gary.FetchOptions, signIn: string) {
   const response = yield* fetch(url, options).pipe(Effect.mapError((error) => unavailable(error.message)));
+  if (response.status === 429) return yield* Effect.fail(rateLimited());
   if (response.status === 400 || response.status === 401 || response.status === 403) return yield* Effect.fail(signedOut(signIn));
   if (response.status !== 200) return yield* Effect.fail(unavailable(`The request to ${url.split("/")[2]} failed with HTTP ${response.status}`));
   return response.text;
@@ -230,43 +243,97 @@ const grok = Effect.gen(function* () {
   return { plan: null, windows: [window] };
 });
 
+const decodeOpenCodeKey = (text: string) =>
+  Option.match(Schema.decodeUnknownOption(OpenCodeCredential)(text.trim()), {
+    onNone: () => null,
+    onSome: (credential) => {
+      if (credential.type === "oauth") return credential.expires && expired(credential.expires) ? null : (credential.access ?? null);
+      return credential.key ?? null;
+    },
+  });
+
+const openCodeKeyFromAuthFile = host.readFile(openCodeAuthFile).pipe(
+  Effect.map((text) => {
+    const entries = Option.getOrNull(Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)))(text));
+    const entry = entries?.["opencode-go"] ?? entries?.["opencode"];
+    return entry ? decodeOpenCodeKey(JSON.stringify(entry)) : null;
+  }),
+  Effect.orElseSucceed(() => null),
+);
+
+const openCodeKey = Effect.gen(function* () {
+  const result = yield* exec(["/bin/sh", "-c", openCodeScript]);
+  const key = result.status === 0 ? decodeOpenCodeKey(result.stdout) : null;
+  if (key) return key;
+  const fallback = yield* openCodeKeyFromAuthFile;
+  if (fallback) return fallback;
+  return yield* Effect.fail(signedOut(openCodeSignIn));
+});
+
+const openCodeGo = Effect.gen(function* () {
+  const key = yield* openCodeKey;
+  const response = yield* fetch("https://opencode.ai/zen/go/v1/usage", { headers: { Authorization: `Bearer ${key}`, Accept: "application/json" } }).pipe(
+    Effect.mapError((error) => unavailable(error.message)),
+  );
+  if (response.status === 429) return yield* Effect.fail(rateLimited());
+  if (response.status === 401) return yield* Effect.fail(signedOut(openCodeSignIn));
+  if (response.status === 403) return yield* Effect.fail(unavailable("This OpenCode account has no Go subscription"));
+  if (response.status !== 200) return yield* Effect.fail(unavailable(`The request to opencode.ai failed with HTTP ${response.status}`));
+  const { usage } = yield* Schema.decodeUnknownEffect(OpenCodeGoUsage)(response.text).pipe(
+    Effect.mapError(() => unavailable("Unexpected usage response")),
+  );
+  return { plan: null, windows: openCodeGoWindows(usage) };
+});
+
 const collectors: Collector[] = [
   { id: "claude", name: "Claude", collect: claude },
   { id: "codex", name: "Codex", collect: codex },
   { id: "grok", name: "Grok", collect: grok },
+  { id: "opencode-go", name: "OpenCode Go", collect: openCodeGo },
 ];
 
 const period = 5 * 60_000;
+const staleAfter = 60_000;
 const Stored = Schema.Struct({
   checkedAt: Schema.Finite,
   providers: Schema.Array(
     Schema.Struct({
-      id: Schema.Literals(["claude", "codex", "grok"]),
+      id: Schema.Literals(providerIds),
       plan: Schema.NullOr(Schema.String),
       windows: Schema.mutable(
         Schema.Array(Schema.Struct({ label: Schema.String, percent: Schema.Finite, resetsAt: Schema.NullOr(Schema.Finite), period: Schema.NullOr(Schema.Finite) })),
       ),
       fetchedAt: Schema.NullOr(Schema.Finite),
-      problem: Schema.NullOr(Schema.Struct({ kind: Schema.Literals(["signed-out", "unavailable"]), message: Schema.String })),
+      problem: Schema.NullOr(Schema.Struct({ kind: Schema.Literals(["signed-out", "unavailable", "rate-limited"]), message: Schema.String, retryAt: Schema.optional(Schema.Finite) })),
     }),
   ),
 });
 
+const Disabled = Schema.Array(Schema.Literals(providerIds));
+
 const stored = Option.getOrNull(Schema.decodeUnknownOption(Stored)(Effect.runSync(host.storage.get("usage"))));
+const disabled = Option.getOrElse(Schema.decodeUnknownOption(Disabled)(Effect.runSync(host.storage.get("disabled"))), (): readonly ProviderId[] => []);
 let providers: Provider[] = collectors.map(({ id, name }) => ({
   id,
   name,
+  enabled: !disabled.includes(id),
   plan: null,
   windows: [],
   fetchedAt: null,
   problem: null,
   ...stored?.providers.find((provider) => provider.id === id),
 }));
+const enabled = (id: ProviderId) => providers.some((provider) => provider.id === id && provider.enabled);
 let checkedAt = stored?.checkedAt ?? 0;
 let refreshing = false;
 
 const publish = Effect.suspend(() => host.publish({ providers }));
-const save = Effect.suspend(() => host.storage.set("usage", { checkedAt, providers }));
+const save = Effect.suspend(() =>
+  host.storage.set("usage", { checkedAt, providers: providers.map(({ enabled: _, ...provider }) => provider) }),
+);
+const saveDisabled = Effect.suspend(() =>
+  host.storage.set("disabled", providers.filter((provider) => !provider.enabled).map((provider) => provider.id)),
+);
 
 const collect = ({ id, name, collect }: Collector) =>
   collect.pipe(
@@ -282,16 +349,30 @@ const collect = ({ id, name, collect }: Collector) =>
     Effect.catch((error) => Effect.ignore(host.log(`publishing ${name} failed: ${error.message}`))),
   );
 
+const backingOff = (id: ProviderId) =>
+  providers.some((provider) => provider.id === id && (provider.problem?.retryAt ?? 0) > Date.now());
+
 const refresh = Effect.suspend(() => {
   if (refreshing) return Effect.void;
   refreshing = true;
   checkedAt = Date.now();
-  return Effect.forEach(collectors, collect, { concurrency: "unbounded", discard: true }).pipe(
+  return Effect.forEach(collectors.filter(({ id }) => enabled(id) && !backingOff(id)), collect, { concurrency: "unbounded", discard: true }).pipe(
     Effect.andThen(Effect.ignore(save)),
     Effect.ensuring(Effect.sync(() => void (refreshing = false))),
     Effect.uninterruptible,
   );
 });
+
+const setEnabled = (id: string, on: boolean) =>
+  Effect.gen(function* () {
+    const collector = collectors.find((each) => each.id === id);
+    if (!collector) return yield* Effect.fail(new Error(`Unknown provider ${id}; use one of ${providerIds.join(", ")}`));
+    providers = providers.map((provider) => (provider.id === id ? { ...provider, enabled: on } : provider));
+    yield* Effect.ignore(saveDisabled);
+    yield* Effect.ignore(publish);
+    if (on && !backingOff(collector.id)) yield* Effect.forkDetach(Effect.andThen(collect(collector), Effect.ignore(save)));
+    return { providers };
+  });
 
 const poll = Effect.suspend(() => {
   const wait = checkedAt + period - Date.now();
@@ -310,7 +391,11 @@ export default {
   ),
 
   methods: {
+    enable: (id: string) => setEnabled(id, true),
+    disable: (id: string) => setEnabled(id, false),
+    toggle: (id: string) => setEnabled(id, !enabled(id as ProviderId)),
     refresh: () => Effect.map(refresh, () => ({ providers })),
+    refreshIfStale: () => Effect.map(Date.now() - checkedAt < staleAfter ? Effect.void : refresh, () => ({ providers })),
     state: () => ({ providers }),
   },
 } satisfies Gary.Service;

@@ -56,6 +56,15 @@ export const GrokBilling = Schema.fromJsonString(
   }),
 );
 
+export const OpenCodeCredential = Schema.fromJsonString(
+  Schema.Struct({ type: Schema.String, access: Text, key: Text, expires: Count }),
+);
+
+const OpenCodeGoWindow = Schema.optional(Schema.NullOr(Schema.Struct({ status: Text, percent: Schema.Number, resetsAt: Text })));
+export const OpenCodeGoUsage = Schema.fromJsonString(
+  Schema.Struct({ usage: Schema.Struct({ rolling: OpenCodeGoWindow, weekly: OpenCodeGoWindow, monthly: OpenCodeGoWindow }) }),
+);
+
 const hour = 3_600_000;
 const day = 24 * hour;
 const claudeKinds = [
@@ -114,6 +123,26 @@ export function codexWindows(limits: NonNullable<NonNullable<CodexReply["result"
   );
 }
 
+function monthBefore(milliseconds: number) {
+  const date = new Date(milliseconds);
+  date.setUTCMonth(date.getUTCMonth() - 1);
+  return milliseconds - date.getTime();
+}
+
+export function openCodeGoWindows(usage: typeof OpenCodeGoUsage.Type["usage"]): Window[] {
+  const windows = [
+    { label: "Session", window: usage.rolling, period: () => 5 * hour },
+    { label: "Weekly", window: usage.weekly, period: () => 7 * day },
+    { label: "Monthly", window: usage.monthly, period: monthBefore },
+  ];
+  return windows.flatMap(({ label, window, period }) => {
+    if (!window) return [];
+    const resetsAt = time(window.resetsAt);
+    const percent = window.status === "rate-limited" ? Math.max(100, window.percent) : window.percent;
+    return [{ label, percent, resetsAt, period: resetsAt === null ? null : period(resetsAt) }];
+  });
+}
+
 export function periodLabel(type: string) {
   const period = type.replace(/^USAGE_PERIOD_TYPE_/, "");
   return periods[period] ?? capitalize(period.toLowerCase());
@@ -148,5 +177,5 @@ export function alarming(percent: number) {
 }
 
 export function anyAlarming(providers: readonly Provider[]) {
-  return providers.some((provider) => !provider.problem && provider.windows.some((window) => alarming(window.percent)));
+  return providers.some((provider) => provider.enabled && !provider.problem && provider.windows.some((window) => alarming(window.percent)));
 }
