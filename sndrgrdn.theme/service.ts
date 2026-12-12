@@ -484,6 +484,89 @@ const applyBarAlpha = Effect.fn("Theme.applyBarAlpha")(function* (alpha: number)
   yield* run("gary", ["applyTheme", JSON.stringify({ bar: { "background-alpha": alpha } })]);
 });
 
+function garyConfigured(key: string): unknown {
+  return field(Option.getOrElse(parseObject(read(`${home}/.config/gary/theme.json`) ?? ""), () => ({})), key);
+}
+
+function garyRadii() {
+  const radius = garyConfigured("radius");
+  const size = (key: string, fallback: number) => {
+    const value = field(radius, key);
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
+  };
+  return { control: size("control", 6), surface: size("surface", 12) };
+}
+
+function garyFonts() {
+  const fonts = garyConfigured("fonts");
+  const family = (name: string) => {
+    const value = field(field(fonts, name), "family");
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim();
+    if (trimmed === "" || trimmed === "system") return null;
+    if (trimmed === "monospaced") return "monospace";
+    return `"${trimmed.replace(/["'\\]/g, "")}", monospace`;
+  };
+  return { body: family("body"), mono: family("mono") };
+}
+
+function t3CodePrelude() {
+  const { control, surface } = garyRadii();
+  const { body, mono } = garyFonts();
+  const variables = [
+    `--omarchy-radius: ${surface}px`,
+    `--omarchy-control-radius: ${control}px`,
+    "--radius: var(--omarchy-radius)",
+  ];
+  if (body) variables.push(`--font-sans: ${body}`, "--default-font-family: var(--font-sans)");
+  if (mono ?? body) variables.push(`--font-mono: ${mono ?? body}`);
+  const css = [`:root { ${variables.join("; ")}; }`];
+  if (body) css.push("html, body { font-family: var(--font-sans) !important; }");
+  if (surface === 0) css.push("*, *::before, *::after { border-radius: 0 !important; }");
+  return css.join("\n");
+}
+
+const selectT3CodeTheme = Effect.fn("Theme.t3CodeSelect")(function* () {
+  const settings = `${home}/.t3/userdata/settings.json`;
+  const text = read(settings) ?? "{\n}\n";
+  const parsed = parseObject(text);
+  if (Option.isNone(parsed)) return yield* new ThemeError({ message: `could not parse ${settings}` });
+  if (parsed.value.defaultTheme === "omarchy") return;
+  const stamped = setJSONString("defaultTheme", "omarchy", text);
+  const updated = setJSONString("defaultThemeSetAt", new Date().toISOString(), stamped);
+  if (Option.getOrUndefined(parseObject(updated))?.defaultTheme !== "omarchy") return yield* new ThemeError({ message: `could not set the theme in ${settings}` });
+  yield* write(updated, settings);
+});
+
+const t3CodeTarget: Target = {
+  name: "T3 Code",
+  installed: Effect.sync(() => exists(`${home}/.t3/userdata`)),
+  apply: Effect.fn("Theme.t3Code")(function* ({ notes }: Applied) {
+    const palette = read(currentFile("t3code.json"));
+    if (palette === null) return yield* new ThemeError({ message: "the staged theme has no t3code.json" });
+    const chrome = read(currentFile("t3code.css")) ?? "";
+    if (palette.includes("{{") || chrome.includes("{{")) {
+      notes.push("  note   T3 Code: the theme has unresolved colors, so its previous palette stays");
+      return;
+    }
+    const parsed = parseObject(palette);
+    if (Option.isNone(parsed)) return yield* new ThemeError({ message: "the staged t3code.json is not a JSON object" });
+    const shipped = typeof parsed.value.css === "string" ? parsed.value.css : "";
+    const theme = { ...parsed.value, css: [t3CodePrelude(), chrome, shipped].filter((part) => part !== "").join("\n") };
+
+    // T3 Code watches its themes directory and retints every client on change,
+    // so the file is staged outside that directory and moved in whole.
+    const file = `${home}/.t3/userdata/themes/omarchy.json`;
+    const staging = `${paths.support}/t3code.json.staging`;
+    yield* mkdir(paths.support);
+    yield* mkdir(dirname(file));
+    yield* writeFile(staging, pretty(theme) + "\n");
+    const published = yield* exec(["/bin/mv", "-f", staging, file]);
+    if (published.status !== 0) return yield* new ThemeError({ message: published.stderr.trim() || "could not publish the T3 Code theme" });
+    yield* selectT3CodeTheme();
+  }),
+};
+
 const targets: Target[] = [
   {
     name: "macOS appearance",
@@ -603,6 +686,7 @@ const targets: Target[] = [
       yield* setTheme("omarchy", `${app}/settings.json`);
     }),
   },
+  t3CodeTarget,
   {
     name: "Ghostty",
     installed: Effect.sync(() => ["/Applications", `${home}/Applications`].some((folder) => exists(`${folder}/Ghostty.app`))),
