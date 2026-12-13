@@ -1,6 +1,6 @@
 import { Effect, host } from "gary:effect";
 
-const width = 220;
+const width = 248;
 const rowHeight = 28;
 
 type Action = { id: string; label: string; argv: string[] };
