@@ -5,6 +5,7 @@ Shows the workspaces and active binding mode of Gary WM in the bar, one row per 
 - The focused workspace shows a glyph for its layout: `󰝥` for accordion and `󱓻` for dwindle/tiles. Other workspaces show their number.
 - Empty workspaces are dimmed.
 - Click a workspace to switch to it.
+- Right-click the workspace row to open the Gary WM menu (layout, re-tile, reload config, enable/disable, quit).
 - Each display shows only its own workspaces.
 - Non-`main` binding modes appear beside the workspace row.
 

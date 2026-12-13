@@ -4,8 +4,8 @@
   "id": "sndrgrdn.wm",
   "name": "Gary WM",
   "version": "0.1.0",
-  "kinds": ["service", "bar-widget"],
-  "entryPoints": { "service": "service.ts", "bar-widget": "widget.tsx" },
+  "kinds": ["service", "bar-widget", "menu"],
+  "entryPoints": { "service": "service.ts", "bar-widget": "widget.tsx", "menu": "menu.tsx" },
   "subscribes": ["sndrgrdn.wm"],
   "uses": ["exec"]
 }

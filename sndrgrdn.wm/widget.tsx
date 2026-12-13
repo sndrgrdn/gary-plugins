@@ -7,6 +7,7 @@ function label(workspace: Workspace): Gary.Node {
     <text
       key={String(workspace.number)}
       action={String(workspace.number)}
+      rightAction="menu"
       color={!workspace.focused && workspace.empty ? "alpha(foreground, 0.5)" : "foreground"}
       width={20}
       align="center"
@@ -22,14 +23,15 @@ export default {
     const workspaces = topic?.displays.find((display) => display.uuid === state.display?.id)?.workspaces ?? [];
     const mode = topic?.mode && topic.mode !== "main" ? topic.mode : null;
     return (
-      <row gap={0}>
+      <row gap={0} rightAction="menu">
         {workspaces.map(label)}
-        {mode ? <text key="mode" color="accent" padding={[0, 4]}>{mode}</text> : null}
+        {mode ? <text key="mode" rightAction="menu" color="accent" padding={[0, 4]}>{mode}</text> : null}
       </row>
     );
   },
 
   onAction(action) {
+    if (action === "menu") return host.toggle();
     Effect.runFork(host.exec(["gary-wm", "workspace", action]));
   },
 } satisfies Gary.BarWidget;
