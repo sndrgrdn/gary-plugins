@@ -16,7 +16,7 @@ function icon(app: string) {
 
 export default {
   render(state) {
-    const app = state["sndrgrdn.dinky"]?.app;
+    const app = state["sndrgrdn.wm"]?.app ?? state["sndrgrdn.dinky"]?.app;
     if (!app) return <row />;
     return (
       <row gap={4} padding={[0, 0, 0, state.theme.spacing.item]} opacity={0.85}>

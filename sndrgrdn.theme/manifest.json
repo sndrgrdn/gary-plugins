@@ -6,7 +6,7 @@
   "version": "0.7.0",
   "kinds": ["service", "menu"],
   "entryPoints": { "service": "service.ts", "menu": "menu.tsx" },
-  "subscribes": ["sndrgrdn.dinky", "sndrgrdn.theme"],
+  "subscribes": ["sndrgrdn.wm", "sndrgrdn.dinky", "sndrgrdn.theme"],
   "uses": ["files", "exec", "wallpaper"],
   "hotkeys": [
     { "id": "picker", "keys": "ctrl+alt+cmd+space" },

@@ -6,6 +6,6 @@
   "version": "0.1.1",
   "kinds": ["bar-widget"],
   "entryPoints": { "bar-widget": "widget.tsx" },
-  "subscribes": ["sndrgrdn.dinky"],
+  "subscribes": ["sndrgrdn.wm", "sndrgrdn.dinky"],
   "uses": ["files"]
 }

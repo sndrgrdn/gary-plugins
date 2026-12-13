@@ -178,6 +178,7 @@ declare namespace Gary {
   }
   interface Topics {
     "sndrgrdn.dinky": import("../sndrgrdn.dinky/topic").Topic;
+    "sndrgrdn.wm": import("../sndrgrdn.wm/topic").Topic;
   }
   interface State extends Partial<Topics> {
     settings: { [key: string]: Json };

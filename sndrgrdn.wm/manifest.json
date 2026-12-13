@@ -1,0 +1,11 @@
+{
+  "$schema": "./manifest.schema.json",
+  "schemaVersion": 1,
+  "id": "sndrgrdn.wm",
+  "name": "Gary WM",
+  "version": "0.1.0",
+  "kinds": ["service", "bar-widget"],
+  "entryPoints": { "service": "service.ts", "bar-widget": "widget.tsx" },
+  "subscribes": ["sndrgrdn.wm"],
+  "uses": ["exec"]
+}

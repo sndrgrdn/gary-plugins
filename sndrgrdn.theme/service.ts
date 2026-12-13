@@ -1069,7 +1069,7 @@ const start = Effect.gen(function* () {
     }),
   );
   yield* detach(warmPreviews());
-  yield* topic("sndrgrdn.dinky").pipe(
+  yield* Stream.merge(topic("sndrgrdn.wm"), topic("sndrgrdn.dinky")).pipe(
     Stream.map((value) => value.displays.map((display) => display.workspaces.find((each) => each.focused)?.number ?? "").join(",")),
     Stream.changes,
     Stream.drop(1),

@@ -19,7 +19,7 @@ Applying a theme updates each of these that is installed:
 
 - macOS light or dark mode
 - the wallpaper on every display; it is put back when a workspace switch changes it
-- Gary's palette, `~/.config/gary/palette.toml`, so the bar and every plugin follow it
+- Gary's palette, `~/.config/gary/palette.toml`, so the bar, every plugin, and Gary WM (`gary:<key>` border colours) follow it
 - Gary's bar opacity, from the theme's `shell.toml` `[bar] background-alpha`, unless `~/.config/gary/theme.json` sets `bar.background-alpha` itself, which wins
 - dinky
 - Rex
