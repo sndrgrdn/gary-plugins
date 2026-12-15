@@ -567,6 +567,73 @@ const t3CodeTarget: Target = {
   }),
 };
 
+const setSuperegoThemeLive = Effect.fn("Theme.superegoLive")(function* (socketPath: string) {
+  const python = yield* which("python3");
+  if (!python) return false;
+  const script = [
+    "import json, socket, sys",
+    "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+    "s.settimeout(3)",
+    "try:",
+    "    s.connect(sys.argv[1])",
+    "except OSError:",
+    "    sys.exit(2)",
+    's.sendall((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "app.settings.set", "params": {"key": "app.theme", "value": "omarchy"}}) + "\\n").encode())',
+    'buf = b""',
+    'while b"\\n" not in buf:',
+    "    chunk = s.recv(4096)",
+    "    if not chunk: break",
+    "    buf += chunk",
+    "s.close()",
+    "resp = json.loads(buf.decode())",
+    'if "error" in resp:',
+    '    sys.stderr.write(str(resp["error"]) + "\\n")',
+    "    sys.exit(1)",
+  ].join("\n");
+  const result = yield* exec([python, "-c", script, socketPath]);
+  if (result.status === 0) return true;
+  if (result.status === 2) return false;
+  return yield* new ThemeError({ message: result.stderr.trim() || "could not set the Superego theme over its socket" });
+});
+
+const selectSuperegoTheme = Effect.fn("Theme.superegoSelect")(function* () {
+  const settings = `${home}/.superego/app-settings.json`;
+  const text = read(settings) ?? "{\n}\n";
+  const parsed = parseObject(text);
+  if (Option.isNone(parsed)) return yield* new ThemeError({ message: `could not parse ${settings}` });
+  if (parsed.value["app.theme"] === "omarchy") return;
+  if (exists(settings)) yield* backUp(yield* realpath(settings));
+  if (yield* setSuperegoThemeLive(`${home}/.superego/superego-app.sock`)) return;
+  const updated = setJSONString("app.theme", "omarchy", text);
+  if (Option.getOrUndefined(parseObject(updated))?.["app.theme"] !== "omarchy") {
+    return yield* new ThemeError({ message: `could not set the theme in ${settings}` });
+  }
+  yield* write(updated, settings);
+});
+
+const superegoTarget: Target = {
+  name: "Superego",
+  installed: Effect.sync(() => exists(`${home}/.superego`)),
+  apply: Effect.fn("Theme.superego")(function* ({ notes }: Applied) {
+    const palette = read(currentFile("superego.json"));
+    if (palette === null) return yield* new ThemeError({ message: "the staged theme has no superego.json" });
+    if (palette.includes("{{")) {
+      notes.push("  note   Superego: the theme has unresolved colors, so its previous palette stays");
+      return;
+    }
+    if (Option.isNone(parseObject(palette))) return yield* new ThemeError({ message: "the staged superego.json is not a JSON object" });
+
+    const file = `${home}/.superego/themes/omarchy.json`;
+    const staging = `${paths.support}/superego.json.staging`;
+    yield* mkdir(paths.support);
+    yield* mkdir(dirname(file));
+    yield* writeFile(staging, palette.endsWith("\n") ? palette : palette + "\n");
+    const published = yield* exec(["/bin/mv", "-f", staging, file]);
+    if (published.status !== 0) return yield* new ThemeError({ message: published.stderr.trim() || "could not publish the Superego theme" });
+    yield* selectSuperegoTheme();
+  }),
+};
+
 const targets: Target[] = [
   {
     name: "macOS appearance",
@@ -687,6 +754,7 @@ const targets: Target[] = [
     }),
   },
   t3CodeTarget,
+  superegoTarget,
   {
     name: "Ghostty",
     installed: Effect.sync(() => ["/Applications", `${home}/Applications`].some((folder) => exists(`${folder}/Ghostty.app`))),

@@ -32,10 +32,13 @@ Applying a theme updates each of these that is installed:
 - Helium
 - Cursor
 - T3 Code
+- Superego
 
 The first time it changes an app's config file, it keeps a copy of the original in `~/Library/Application Support/Gary/theme/backups`. It writes what it did to `apply.log` in the same folder.
 
 T3 Code is themed through the theme the plugin publishes: `omarchy.json` in `~/.t3/userdata/themes`, which the plugin also selects in T3 Code's own settings. T3 Code watches that folder, so a running window retints on every switch. Its corners follow `radius` in `~/.config/gary/theme.json`, and its text follows `fonts` there.
+
+Superego is themed the same way: the plugin publishes `omarchy.json` in `~/.superego/themes` (which Superego watches for live reload) and selects `omarchy` over `~/.superego/superego-app.sock` when Superego is running, or in `~/.superego/app-settings.json` when it is closed.
 
 ## Themes
 
