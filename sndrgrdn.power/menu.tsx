@@ -1,5 +1,5 @@
-import { Effect, Option, Schedule, Schema, host as lifted } from "gary:effect";
-import { glyph } from "./glyph";
+import { Effect, Option, Schedule, Schema, host } from "gary:effect";
+import { batteryGlyph, batteryMode, hasBattery, type BatteryMode, type PresentBattery } from "./battery";
 
 type Spacing = Gary.Theme["spacing"];
 type Theme = Gary.Theme;
@@ -18,57 +18,65 @@ const Details = Schema.Struct({
 });
 type Details = typeof Details.Type;
 
-let details: Details | null = Option.getOrNull(Schema.decodeUnknownOption(Details)(host.storage.get("details")));
+const statusLabels: Record<BatteryMode, string> = {
+  draining: "On battery",
+  charging: "Charging",
+  full: "Fully charged",
+  holding: "On power, not charging",
+};
+
+let details: Details | null = null;
 
 function field(report: string, key: string) {
-  return new RegExp(`"${key}"\\s*=\\s*(\\d+)`).exec(report)?.[1] ?? null;
+  return new RegExp(`"${key}"\\s*=\\s*(-?\\d+)`).exec(report)?.[1] ?? null;
 }
 
-function parse(report: string): Details {
-  const number = (key: string) => {
+function parseDetails(report: string): Details {
+  const readNumber = (key: string) => {
     const value = field(report, key);
     return value === null ? null : Number(value);
   };
-  const minutes = (key: string) => {
-    const value = number(key);
-    return value === null || value >= 65535 ? null : value;
+  const readMinutes = (key: string) => {
+    const value = readNumber(key);
+    return value === null || value < 0 || value >= 65535 ? null : value;
   };
-  const [raw, design, volts] = [number("AppleRawMaxCapacity"), number("DesignCapacity"), number("Voltage")];
+  const raw = readNumber("AppleRawMaxCapacity");
+  const design = readNumber("DesignCapacity");
+  const volts = readNumber("Voltage");
   const amperage = field(report, "InstantAmperage");
   const milliamps = amperage === null ? null : Number(BigInt.asIntN(64, BigInt(amperage)));
   return {
-    health: raw && design ? Math.min(100, Math.round((raw / design) * 100)) : null,
-    cycles: number("CycleCount"),
-    toFull: minutes("AvgTimeToFull"),
-    toEmpty: minutes("AvgTimeToEmpty"),
-    watts: volts && milliamps ? Math.abs((volts * milliamps) / 1e6) : null,
+    health: raw !== null && raw > 0 && design !== null && design > 0 ? Math.min(100, Math.round((raw / design) * 100)) : null,
+    cycles: readNumber("CycleCount"),
+    toFull: readMinutes("AvgTimeToFull"),
+    toEmpty: readMinutes("AvgTimeToEmpty"),
+    watts: volts !== null && volts > 0 && milliamps !== null && milliamps !== 0 ? Math.abs((volts * milliamps) / 1e6) : null,
   };
 }
 
-const refresh = lifted.exec(["/usr/sbin/ioreg", "-rn", "AppleSmartBattery"]).pipe(
-  Effect.flatMap((result) => {
-    details = parse(result.stdout);
-    return lifted.storage.set("details", details);
-  }),
-  Effect.catchTag("HostError", (error) => lifted.log(`ioreg failed: ${error.message}`)),
-);
+const loadCachedDetails = Effect.gen(function* () {
+  const stored = yield* host.storage.get("details");
+  details = Option.getOrNull(Schema.decodeUnknownOption(Details)(stored));
+}).pipe(Effect.catchTag("HostError", (error) => host.log(`failed to read cached details: ${error.message}`).pipe(Effect.ignore)));
 
-function duration(minutes: number | null) {
+const refresh = Effect.gen(function* () {
+  const result = yield* host.exec(["/usr/sbin/ioreg", "-rn", "AppleSmartBattery"]);
+  if (result.status !== 0) {
+    const reason = result.stderr.trim();
+    yield* host
+      .log(reason ? `ioreg exited with status ${result.status}: ${reason}` : `ioreg exited with status ${result.status}`)
+      .pipe(Effect.ignore);
+    return;
+  }
+  details = parseDetails(result.stdout);
+  yield* host.storage
+    .set("details", details)
+    .pipe(Effect.catchTag("HostError", (error) => host.log(`failed to cache details: ${error.message}`).pipe(Effect.ignore)));
+}).pipe(Effect.catchTag("HostError", (error) => host.log(`ioreg failed: ${error.message}`).pipe(Effect.ignore)));
+
+function formatDuration(minutes: number | null) {
   if (minutes === null) return "—";
   return minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;
-}
-
-function mode(battery: Gary.Battery) {
-  if (battery.source === "battery") return "draining";
-  if (battery.charging) return "charging";
-  return (battery.percent ?? 0) >= 99 ? "full" : "holding";
-}
-
-function status(battery: Gary.Battery) {
-  const now = mode(battery);
-  if (now === "full") return "Fully charged";
-  if (now === "holding") return "On power, not charging";
-  return now === "charging" ? "Charging" : "On battery";
 }
 
 function Divider({ name, theme }: { name: string; theme: Theme }) {
@@ -99,13 +107,15 @@ function Grid({ name, rows, spacing }: { name: string; rows: [string, string][];
   );
 }
 
-function batteryRows(battery: Gary.Battery): [string, string][] {
-  const now = mode(battery);
+function batteryRows(battery: PresentBattery): [string, string][] {
+  const mode = batteryMode(battery);
+  const remainingMinutes =
+    mode === "charging" ? (details?.toFull ?? null) : mode === "draining" ? (details?.toEmpty ?? null) : null;
   return [
     ["Health", details?.health == null ? "—" : `${details.health}%`],
     ["Charge cycles", details?.cycles == null ? "—" : String(details.cycles)],
-    [now === "charging" ? "Time to full" : "Time left", now === "full" || now === "holding" ? "—" : duration((now === "charging" ? details?.toFull : details?.toEmpty) ?? null)],
-    [now === "charging" ? "Charging" : "Discharging", details?.watts ? `${details.watts.toFixed(1)} W` : "—"],
+    [mode === "charging" ? "Time to full" : "Time left", formatDuration(remainingMinutes)],
+    [mode === "charging" ? "Charging" : "Discharging", details?.watts ? `${details.watts.toFixed(1)} W` : "—"],
   ];
 }
 
@@ -122,22 +132,25 @@ function systemRows(system: Gary.System | undefined): [string, string][] {
 export default {
   surface: { attach: true, anchors: { top: true, right: true }, margins: { top: 4, right: 4 } },
 
-  effect: Effect.repeat(refresh, Schedule.spaced("5 seconds")),
+  effect: Effect.gen(function* () {
+    yield* loadCachedDetails;
+    yield* Effect.repeat(refresh, Schedule.spaced("5 seconds"));
+  }),
 
   render(state) {
     const { theme } = state;
     const { spacing } = theme;
     const battery = state.battery;
-    if (!battery?.present || battery.percent === null) {
+    if (!hasBattery(battery)) {
       return <text color="dim" padding={spacing.section}>No battery</text>;
     }
     return (
       <column width={width} padding={[spacing.item, spacing.item, spacing.section, spacing.item]} gap={spacing.item}>
         <row key="hero" height={rowHeight + 2 * spacing.item} padding={[0, spacing.item]}>
-          <text key="icon" font="icon" fontSize={22} width={28} align="center" y={0.5} color="foreground">{glyph(battery, battery.percent)}</text>
+          <text key="icon" font="icon" fontSize={22} width={28} align="center" y={0.5} color="foreground">{batteryGlyph(battery)}</text>
           <column key="labels" gap={0}>
             <text key="title" style="title">Battery</text>
-            <text key="status" fontSize={11} color="dim">{status(battery).toUpperCase()}</text>
+            <text key="status" fontSize={11} color="dim">{statusLabels[batteryMode(battery)].toUpperCase()}</text>
           </column>
           <spacer />
           <text key="percent" style="title" fontSize={20}>{battery.percent}%</text>

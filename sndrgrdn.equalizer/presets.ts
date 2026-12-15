@@ -1,6 +1,6 @@
 export type Preset = { id: string; name: string; summary: string; equalizer: Gary.Equalizer | null };
 
-export const bassShelf = { frequency: 100, maxGain: 12 };
+export const bassShelf = { frequency: 100, maxGain: 12, q: 0.7 } as const;
 
 const harmanBands: Gary.EqualizerBand[] = [
   { type: "lowShelf", frequency: 105, gain: 6.4, q: 0.7 },
@@ -29,13 +29,23 @@ export const presets: Preset[] = [
     summary: "Harman with 2.5 dB more bass",
     equalizer: {
       preamp: -0.8,
-      bands: [...harmanBands, { type: "lowShelf", frequency: bassShelf.frequency, gain: 2.5, q: 0.7 }],
+      bands: [...harmanBands, { type: "lowShelf", frequency: bassShelf.frequency, gain: 2.5, q: bassShelf.q }],
     },
   },
 ];
 
-export function presetById(id: string) {
+export function presetById(id: string): Preset {
   return presets.find((preset) => preset.id === id) ?? presets[0];
+}
+
+export function parseBass(value: unknown): number {
+  const gain = Number(value);
+  if (!Number.isFinite(gain)) return 0;
+  return Math.min(bassShelf.maxGain, Math.max(0, Math.round(gain * 2) / 2));
+}
+
+export function isActive(preset: string, bass: number): boolean {
+  return preset !== "off" || bass > 0;
 }
 
 export function compose(preset: Preset, bass: number): Gary.Equalizer | null {
@@ -44,6 +54,6 @@ export function compose(preset: Preset, bass: number): Gary.Equalizer | null {
   if (bass === 0) return base;
   return {
     preamp: base.preamp,
-    bands: [...base.bands, { type: "lowShelf", frequency: bassShelf.frequency, gain: bass, q: 0.7 }],
+    bands: [...base.bands, { type: "lowShelf", frequency: bassShelf.frequency, gain: bass, q: bassShelf.q }],
   };
 }

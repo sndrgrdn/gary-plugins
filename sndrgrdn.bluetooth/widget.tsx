@@ -1,5 +1,13 @@
 import { Effect, host } from "gary:effect";
+import type { HostError } from "gary:effect";
 import { glyph } from "./glyph";
+
+function run(effect: Effect.Effect<unknown, HostError>) {
+  return effect.pipe(
+    Effect.catchTag("HostError", (error) => host.log(error.message).pipe(Effect.ignore)),
+    Effect.asVoid,
+  );
+}
 
 export default {
   render(state) {
@@ -9,10 +17,13 @@ export default {
   },
 
   onAction(action, _payload, state) {
-    if (action === "toggle") return host.toggle();
+    if (action === "toggle") return run(host.toggle());
     const bluetooth = state.bluetooth;
     if (action !== "power" || !bluetooth) return;
-    const change = bluetooth.permission === "notDetermined" ? host.bluetooth.requestAccess() : host.bluetooth.setPower(!bluetooth.power);
-    return change.pipe(Effect.catchTag("HostError", (error) => host.log(error.message)));
+    const change =
+      bluetooth.permission === "notDetermined"
+        ? host.bluetooth.requestAccess()
+        : host.bluetooth.setPower(bluetooth.power !== true);
+    return run(change);
   },
 } satisfies Gary.BarWidget;

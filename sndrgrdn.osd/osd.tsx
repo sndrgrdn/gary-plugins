@@ -1,10 +1,15 @@
-import { Effect, Option, Queue, Stream, host, topic } from "gary:effect";
+import { Effect, Fiber, Option, Stream, host, topic } from "gary:effect";
 
 type Level = "volume" | "brightness";
 type Reading = { value: number; muted: boolean; display: string | null };
 type Step = { level: Level; direction: -1 | 0 | 1 };
+type Target = { level: Level; reading: Reading };
+type OsdState =
+  | { readonly _tag: "Hidden" }
+  | { readonly _tag: "Showing"; readonly target: Target; readonly hide: Fiber.Fiber<unknown, unknown> | null };
 
 const steps = 16;
+const hideDelay = "1.2 seconds";
 const iconSize = 28;
 const iconWidth = 36;
 const valueWidth = 40;
@@ -15,8 +20,12 @@ const keys: Partial<Record<Gary.MediaKeyName, Step>> = {
   "brightness-up": { level: "brightness", direction: 1 },
   "brightness-down": { level: "brightness", direction: -1 },
 };
-const presses = Effect.runSync(Queue.unbounded<void>());
-let target: { level: Level; reading: Reading } | null = null;
+
+let osd: OsdState = { _tag: "Hidden" };
+
+function currentTarget(level: Level): Reading | null {
+  return osd._tag === "Showing" && osd.target.level === level ? osd.target.reading : null;
+}
 
 function read(state: Pick<Gary.State, "audio" | "brightness">, level: Level): Reading | null {
   if (level === "volume") {
@@ -24,11 +33,13 @@ function read(state: Pick<Gary.State, "audio" | "brightness">, level: Level): Re
     if (output?.volume == null) return null;
     return { value: output.volume, muted: output.muted === true, display: null };
   }
-  const displays = (state.brightness?.displays ?? []).flatMap((display) =>
-    display.brightness === null ? [] : [{ ...display, brightness: display.brightness }],
-  );
-  const display = displays.find((each) => each.builtin) ?? displays[0];
-  return display ? { value: display.brightness, muted: false, display: display.id } : null;
+  const displays = state.brightness?.displays ?? [];
+  const display =
+    displays.find((each) => each.builtin && each.brightness !== null)
+    ?? displays.find((each) => each.brightness !== null);
+  return display && display.brightness !== null
+    ? { value: display.brightness, muted: false, display: display.id }
+    : null;
 }
 
 function current(level: Level) {
@@ -51,31 +62,57 @@ function stepped(from: Reading, direction: Step["direction"]): Reading {
   return { ...from, value, muted: false };
 }
 
-function press(step: Step, from: Reading) {
+const apply = Effect.fn("Osd.apply")(function* (level: Level, from: Reading, to: Reading) {
+  if (level === "brightness") {
+    yield* host.brightness.set(to.value, to.display);
+    return;
+  }
+  if (to.muted !== from.muted) yield* host.audio.setMuted(to.muted);
+  if (to.value !== from.value) yield* host.audio.setVolume(to.value);
+});
+
+const press = Effect.fn("Osd.press")(function* (step: Step, state: Gary.State) {
+  const known = currentTarget(step.level) ?? read(state, step.level);
+  const from = known ?? (yield* current(step.level).pipe(
+    Effect.map((now) => currentTarget(step.level) ?? now),
+  ));
+  if (!from) return;
+
   const to = stepped(from, step.direction);
-  target = { level: step.level, reading: to };
-  Queue.offerUnsafe(presses, undefined);
-  const set = step.level === "brightness"
-    ? host.brightness.set(to.value, to.display)
-    : Effect.all([
-      to.muted === from.muted ? Effect.void : host.audio.setMuted(to.muted),
-      to.value === from.value ? Effect.void : host.audio.setVolume(to.value),
-    ]);
-  return Effect.andThen(host.show("osd"), Effect.asVoid(set));
-}
+  const previous = osd._tag === "Showing" ? osd.hide : null;
+  const self = yield* Effect.fiber;
+  osd = { _tag: "Showing", target: { level: step.level, reading: to }, hide: self };
+  if (previous) yield* Fiber.interrupt(previous);
+
+  yield* host.show("osd").pipe(
+    Effect.onError(() =>
+      Effect.sync(() => {
+        if (osd._tag === "Showing" && osd.hide === self) osd = { _tag: "Hidden" };
+      }),
+    ),
+  );
+  yield* apply(step.level, from, to).pipe(
+    Effect.catchTag("HostError", (error) => Effect.ignore(host.log(`media key failed: ${error.message}`))),
+  );
+
+  yield* Effect.sleep(hideDelay);
+  if (osd._tag !== "Showing" || osd.hide !== self) return;
+  yield* host.hide("osd").pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        if (osd._tag === "Showing" && osd.hide === self) osd = { _tag: "Hidden" };
+      }),
+    ),
+  );
+}, Effect.catchTag("HostError", (error) => Effect.ignore(host.log(`media key failed: ${error.message}`))));
 
 export default {
   surfaces: {
     osd: { anchors: { bottom: true }, margins: { bottom: 68 }, clickThrough: true },
   },
 
-  effect: Stream.fromQueue(presses).pipe(
-    Stream.debounce("1.2 seconds"),
-    Stream.runForEach(() => host.hide("osd").pipe(Effect.andThen(Effect.sync(() => void (target = null))))),
-  ),
-
   render(state) {
-    const shown = target ?? { level: "volume" as const, reading: read(state, "volume") };
+    const shown = osd._tag === "Showing" ? osd.target : { level: "volume" as const, reading: read(state, "volume") };
     const value = shown.reading?.value ?? 0;
     const { spacing } = state.theme;
     return (
@@ -92,8 +129,6 @@ export default {
   onMediaKey(event, state) {
     const step = keys[event.key];
     if (!step) return;
-    const from = target?.level === step.level ? target.reading : read(state, step.level);
-    const run = from ? press(step, from) : current(step.level).pipe(Effect.flatMap((now) => (now ? press(step, now) : Effect.void)));
-    return run.pipe(Effect.catchTag("HostError", (error) => host.log(`media key failed: ${error.message}`)));
+    return press(step, state);
   },
 } satisfies Gary.Overlay;

@@ -1,20 +1,38 @@
-import { Effect, host } from "gary:effect";
+import { Effect, Stream, host, topic } from "gary:effect";
+import { hasBattery, type PresentBattery } from "./battery";
 
-const threshold = 10;
+const lowBatteryThreshold = 10;
 
-const low = (battery: Gary.Battery) =>
-  battery.present && battery.percent !== null && battery.source === "battery" && !battery.charging && battery.percent <= threshold;
+function isLowBattery(battery: Gary.Battery): battery is PresentBattery {
+  return (
+    hasBattery(battery) &&
+    battery.source === "battery" &&
+    !battery.charging &&
+    battery.percent <= lowBatteryThreshold
+  );
+}
 
-const check = Effect.fn("Power.check")(function* (battery: Gary.Battery) {
-  const warned = (yield* host.storage.get("warnedLowBattery")) === true;
-  const now = low(battery);
-  if (now !== warned) yield* host.storage.set("warnedLowBattery", now);
-  if (now && !warned) yield* host.notify.post({ title: "Time to recharge!", body: `Battery is down to ${battery.percent}%`, sound: true });
-});
+const check = Effect.fn("Power.check")(
+  function* (battery: Gary.Battery) {
+    const warned = (yield* host.storage.get("warnedLowBattery")) === true;
+    if (isLowBattery(battery)) {
+      if (!warned) {
+        yield* host.notify.post({
+          title: "Time to recharge!",
+          body: `Battery is down to ${battery.percent}%`,
+          sound: true,
+        });
+        yield* host.storage.set("warnedLowBattery", true);
+      }
+      return;
+    }
+    if (warned) {
+      yield* host.storage.set("warnedLowBattery", false);
+    }
+  },
+  Effect.catchTag("HostError", (error) => host.log(error.message).pipe(Effect.ignore)),
+);
 
 export default {
-  onTopic({ topic, value }) {
-    if (topic !== "battery") return;
-    return check(value).pipe(Effect.catchTag("HostError", (error) => host.log(error.message)));
-  },
+  effect: topic("battery").pipe(Stream.runForEach(check)),
 } satisfies Gary.Service;

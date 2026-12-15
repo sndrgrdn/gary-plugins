@@ -1,5 +1,6 @@
-import { Effect, host as lifted } from "gary:effect";
+import { Effect, host } from "gary:effect";
 import type { HostError } from "gary:effect";
+import { isAudible, level, setChannelVolume, toggleAllMuted } from "./audio";
 import { glyph, headphones } from "./glyph";
 
 type Theme = Gary.Theme;
@@ -11,17 +12,57 @@ const headerHeight = 24;
 const iconWidth = 20;
 const nameWidth = 92;
 const airplayGlyph = "\u{F101E}";
+const camera = /camera|webcam/i;
 
 let problem: string | null = null;
 let airplay: Gary.AirPlayTarget[] | null = null;
 
-function run(effect: Effect.Effect<unknown, HostError>) {
-  problem = null;
-  return effect.pipe(Effect.catchTag("HostError", (error) => Effect.sync(() => void (problem = error.message))));
+function run(effect: Effect.Effect<unknown, HostError>): Effect.Effect<void> {
+  return Effect.sync(() => {
+    problem = null;
+  }).pipe(
+    Effect.andThen(effect),
+    Effect.catchTag("HostError", (error) =>
+      Effect.sync(() => {
+        problem = error.message;
+      }),
+    ),
+    Effect.asVoid,
+  );
 }
 
-function level(device: Gary.AudioDeviceState | null | undefined) {
-  return device?.muted ? 0 : device?.volume ?? 0;
+function isScope(value: string): value is Scope {
+  return value === "output" || value === "input";
+}
+
+function loadAirPlay() {
+  return Effect.gen(function* () {
+    airplay = yield* host.audio.airplay();
+  });
+}
+
+function selectAirPlay(name: string) {
+  return Effect.gen(function* () {
+    const previous = airplay;
+    const next = previous?.map((speaker) => ({ ...speaker, selected: speaker.name === name })) ?? null;
+    airplay = next;
+    yield* host.audio.selectAirPlay(name).pipe(
+      Effect.tapError(() =>
+        Effect.sync(() => {
+          if (airplay === next) airplay = previous;
+        }),
+      ),
+    );
+  });
+}
+
+function selectDevice(id: string, scope: Scope) {
+  return Effect.gen(function* () {
+    yield* host.audio.setDefaultDevice(id, scope);
+    if (scope === "output") {
+      airplay = airplay?.map((speaker) => ({ ...speaker, selected: false })) ?? null;
+    }
+  });
 }
 
 function status(output: Gary.AudioDeviceState | null | undefined) {
@@ -34,8 +75,12 @@ function deviceGlyph(device: Gary.AudioDeviceSummary, scope: Scope) {
   if (device.transport === "bluetooth") return "\u{F00AF}";
   if (device.transport === "airplay") return airplayGlyph;
   if (device.transport === "hdmi" || device.transport === "displayport") return "\u{F0379}";
-  if (device.transport === "continuity" || /camera|webcam/i.test(device.name)) return "\u{F05A0}";
+  if (device.transport === "continuity" || camera.test(device.name)) return "\u{F05A0}";
   return scope === "output" ? "\u{F04C3}" : "\u{F036C}";
+}
+
+function contentWidth({ spacing }: Theme) {
+  return width - 2 * spacing.item;
 }
 
 function rowRadius({ radius, spacing }: Theme) {
@@ -45,7 +90,7 @@ function rowRadius({ radius, spacing }: Theme) {
 function Divider({ name, theme }: { name: string; theme: Theme }) {
   return (
     <row key={name} height={0}>
-      <row key="line" height={1} width={width - 2 * theme.spacing.item} background="border" />
+      <row key="line" height={1} width={contentWidth(theme)} background="border" />
     </row>
   );
 }
@@ -77,7 +122,7 @@ function Choice({ id, glyph, name, action, current, theme }: { id: string; glyph
       height={rowHeight}
       padding={[0, spacing.item]}
       radius={rowRadius(theme)}
-      width={width - 2 * spacing.item}
+      width={contentWidth(theme)}
       action={action}
       background={current ? "selected" : undefined}
       hovered={current ? undefined : { background: "hover" }}
@@ -89,14 +134,15 @@ function Choice({ id, glyph, name, action, current, theme }: { id: string; glyph
 }
 
 function Channel({ scope, state }: { scope: Scope; state: Gary.State }) {
-  const { spacing } = state.theme;
+  const { theme } = state;
+  const { spacing } = theme;
   const now = state.audio?.[scope];
   const speakers = scope === "output" ? airplay ?? [] : [];
   const devices = (state.audio?.devices ?? []).filter((device) => device[scope] && !(speakers.length && device.transport === "airplay"));
   if (!now && !devices.length) return null;
   return (
     <column key={scope} gap={0}>
-      <row key="header" height={headerHeight} padding={[0, spacing.item]} width={width - 2 * spacing.item}>
+      <row key="header" height={headerHeight} padding={[0, spacing.item]} width={contentWidth(theme)}>
         <text key="title" fontSize={11} font="strong" color="dim">{scope.toUpperCase()}</text>
         <spacer />
         <text key="percent" fontSize={11} font="strong" color="dim">{now?.volume == null ? "–" : `${Math.round(level(now) * 100)}%`}</text>
@@ -107,13 +153,13 @@ function Channel({ scope, state }: { scope: Scope; state: Gary.State }) {
         </row>
       ) : null}
       {devices.map((device) => (
-        <Choice id={device.id} glyph={deviceGlyph(device, scope)} name={device.name} action={`${scope}:device:${device.id}`} current={device.id === now?.id} theme={state.theme} />
+        <Choice id={device.id} glyph={deviceGlyph(device, scope)} name={device.name} action={`${scope}:device:${device.id}`} current={device.id === now?.id} theme={theme} />
       ))}
       {speakers.map((speaker) => (
-        <Choice id={`airplay-${speaker.name}`} glyph={airplayGlyph} name={speaker.name} action={`airplay:${speaker.name}`} current={speaker.selected} theme={state.theme} />
+        <Choice id={`airplay-${speaker.name}`} glyph={airplayGlyph} name={speaker.name} action={`airplay:${speaker.name}`} current={speaker.selected} theme={theme} />
       ))}
       {scope === "output" && airplay === null ? (
-        <Choice id="airplay" glyph={airplayGlyph} name="AirPlay Speakers…" action="airplay" current={false} theme={state.theme} />
+        <Choice id="airplay" glyph={airplayGlyph} name="AirPlay Speakers…" action="airplay" current={false} theme={theme} />
       ) : null}
     </column>
   );
@@ -122,7 +168,7 @@ function Channel({ scope, state }: { scope: Scope; state: Gary.State }) {
 function AppVolume({ app, theme }: { app: Gary.AudioApp; theme: Theme }) {
   const { spacing } = theme;
   return (
-    <row key={`app-${app.pid}`} height={rowHeight} padding={[0, spacing.item]} width={width - 2 * spacing.item} gap={spacing.item}>
+    <row key={`app-${app.pid}`} height={rowHeight} padding={[0, spacing.item]} width={contentWidth(theme)} gap={spacing.item}>
       {app.path ? <image key="icon" path={app.path} width={iconWidth} height={iconWidth} /> : <text key="icon" font="icon" fontSize={15} width={iconWidth} align="center" y={0.5} color="dim">{"\u{F147D}"}</text>}
       <text key="name" width={nameWidth} lines={1} truncate="tail">{app.name}</text>
       <slider key="volume" value={app.volume} action={`app:${app.pid}`} width={width - 6 * spacing.item - iconWidth - nameWidth} color="foreground" />
@@ -131,15 +177,16 @@ function AppVolume({ app, theme }: { app: Gary.AudioApp; theme: Theme }) {
 }
 
 function Apps({ state }: { state: Gary.State }) {
-  const { spacing } = state.theme;
+  const { theme } = state;
+  const { spacing } = theme;
   const apps = state.audio?.apps ?? [];
   if (!apps.length) return null;
   return (
     <column key="apps" gap={0}>
-      <row key="header" height={headerHeight} padding={[0, spacing.item]} width={width - 2 * spacing.item}>
+      <row key="header" height={headerHeight} padding={[0, spacing.item]} width={contentWidth(theme)}>
         <text key="title" fontSize={11} font="strong" color="dim">APPS</text>
       </row>
-      {apps.map((app) => <AppVolume app={app} theme={state.theme} />)}
+      {apps.map((app) => <AppVolume app={app} theme={theme} />)}
     </column>
   );
 }
@@ -151,7 +198,7 @@ export default {
     const { theme } = state;
     const { spacing } = theme;
     const { output, input } = state.audio ?? {};
-    const audible = (output != null && !output.muted) || (input != null && !input.muted);
+    const audible = isAudible(state.audio);
     const label = status(output);
     return (
       <column width={width} padding={spacing.item} gap={spacing.item}>
@@ -178,31 +225,22 @@ export default {
   onAction(action, payload, state) {
     const audio = state.audio;
     if (!audio) return;
-    if (action === "mute") {
-      const mute = (audio.output != null && !audio.output.muted) || (audio.input != null && !audio.input.muted);
-      return run(Effect.all([
-        audio.output ? lifted.audio.setMuted(mute) : Effect.void,
-        audio.input ? lifted.audio.setMuted(mute, "input") : Effect.void,
-      ]));
+    if (action === "mute") return run(toggleAllMuted(audio));
+    if (action === "airplay") return run(loadAirPlay());
+    if (action.startsWith("airplay:")) return run(selectAirPlay(action.slice("airplay:".length)));
+    if (action.startsWith("app:")) {
+      const pid = Number(action.slice("app:".length));
+      if (typeof payload !== "number" || !Number.isInteger(pid)) return;
+      return run(host.audio.setAppVolume(pid, payload));
     }
-    if (action === "airplay") return run(lifted.audio.airplay().pipe(Effect.map((targets) => void (airplay = targets))));
-    if (action.startsWith("airplay:")) {
-      const name = action.slice("airplay:".length);
-      airplay = airplay?.map((speaker) => ({ ...speaker, selected: speaker.name === name })) ?? null;
-      return run(lifted.audio.selectAirPlay(name));
-    }
-    if (action.startsWith("app:") && typeof payload === "number") {
-      return run(lifted.audio.setAppVolume(Number(action.slice("app:".length)), payload));
-    }
-    const [scope, verb] = action.split(":") as [Scope, string];
+    const [scope, verb] = action.split(":");
+    if (!isScope(scope)) return;
     const now = audio[scope];
-    if (verb === "volume" && typeof payload === "number") {
-      return run(Effect.all([now?.muted ? lifted.audio.setMuted(false, scope) : Effect.void, lifted.audio.setVolume(payload, scope)]));
-    }
-    if (verb === "mute" && now) return run(lifted.audio.setMuted(!now.muted, scope));
+    if (verb === "volume" && typeof payload === "number") return run(setChannelVolume(now, payload, scope));
+    if (verb === "mute" && now) return run(host.audio.setMuted(!now.muted, scope));
     if (verb === "device") {
-      if (scope === "output") airplay = airplay?.map((speaker) => ({ ...speaker, selected: false })) ?? null;
-      return run(lifted.audio.setDefaultDevice(action.slice(`${scope}:device:`.length), scope));
+      const id = action.slice(`${scope}:device:`.length);
+      if (id) return run(selectDevice(id, scope));
     }
   },
 } satisfies Gary.Menu;

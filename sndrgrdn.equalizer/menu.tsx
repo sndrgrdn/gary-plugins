@@ -1,5 +1,5 @@
-import { Effect, host as lifted } from "gary:effect";
-import { bassShelf, presets } from "./presets";
+import { Effect, host } from "gary:effect";
+import { bassShelf, isActive, presets } from "./presets";
 
 type Theme = Gary.Theme;
 
@@ -9,10 +9,16 @@ const headerHeight = 24;
 
 let problem: string | null = null;
 
-function call(method: string, argument: string) {
-  problem = null;
-  return lifted.call({ kind: "service" }, method, argument).pipe(
-    Effect.catchTag("HostError", (error) => Effect.sync(() => void (problem = error.message))),
+function callService(method: "select" | "bass", argument: string) {
+  return Effect.gen(function* () {
+    problem = null;
+    yield* host.call({ kind: "service" }, method, argument);
+  }).pipe(
+    Effect.catchTag("HostError", (error) =>
+      Effect.sync(() => {
+        problem = error.message;
+      }),
+    ),
   );
 }
 
@@ -47,7 +53,7 @@ export default {
     const equalizer = state["sndrgrdn.equalizer"];
     const preset = equalizer?.preset ?? "off";
     const bass = equalizer?.bass ?? 0;
-    const stalled = equalizer != null && (preset !== "off" || bass > 0) && state.audio?.equalizer == null;
+    const stalled = equalizer != null && isActive(preset, bass) && state.audio?.equalizer == null;
     const issue = problem ?? equalizer?.problem ?? (stalled ? "The equalizer stopped. Pick a preset to start it again." : null);
     return (
       <column width={width} padding={spacing.item} gap={spacing.item}>
@@ -95,7 +101,7 @@ export default {
   },
 
   onAction(action, payload) {
-    if (action.startsWith("preset:")) return call("select", action.slice("preset:".length));
-    if (action === "bass" && typeof payload === "number") return call("bass", String(payload * bassShelf.maxGain));
+    if (action.startsWith("preset:")) return callService("select", action.slice("preset:".length));
+    if (action === "bass" && typeof payload === "number") return callService("bass", String(payload * bassShelf.maxGain));
   },
 } satisfies Gary.Menu;

@@ -1,16 +1,12 @@
-import { Effect, Stream, host, topic, type HostError } from "gary:effect";
+import { Effect, Stream, host, topic } from "gary:effect";
 
 const width = 300;
 const artworkSize = 56;
 let now = Date.now();
 
-function run(effect: Effect.Effect<unknown, HostError>) {
-  Effect.runSync(effect.pipe(Effect.tapError((error) => host.log(error.message)), Effect.ignore));
-}
-
-function position(track: Gary.Track) {
+function position(track: Gary.Track, at: number) {
   if (track.elapsed === null) return 0;
-  const drift = track.playing && track.elapsedAt !== null ? ((now - track.elapsedAt) / 1000) * (track.rate ?? 1) : 0;
+  const drift = track.playing && track.elapsedAt !== null ? Math.max(0, (at - track.elapsedAt) / 1000) * (track.rate ?? 1) : 0;
   return Math.min(track.duration ?? Infinity, track.elapsed + drift);
 }
 
@@ -35,7 +31,7 @@ function Artwork({ path, radius }: { path: string | null; radius: number }) {
   return <image key="artwork" path={path} width={artworkSize} height={artworkSize} radius={radius} clip fit="fill" />;
 }
 
-function Seek({ track, width }: { track: Gary.Track; width: number }) {
+function Seek({ track, width, at }: { track: Gary.Track; width: number; at: number }) {
   if (!track.duration) return null;
   return (
     <column key="seek" gap={0}>
@@ -49,7 +45,7 @@ function Seek({ track, width }: { track: Gary.Track; width: number }) {
         width={width}
       />
       <row key="times" width={width} height={16}>
-        <text key="elapsed" style="dim" font="mono">{clock(position(track))}</text>
+        <text key="elapsed" style="dim" font="mono">{clock(position(track, at))}</text>
         <spacer />
         <text key="duration" style="dim" font="mono">{clock(track.duration)}</text>
       </row>
@@ -57,20 +53,21 @@ function Seek({ track, width }: { track: Gary.Track; width: number }) {
   );
 }
 
-function Player({ track, theme }: { track: Gary.Track; theme: Gary.Theme }) {
+function Player({ track, theme, at }: { track: Gary.Track; theme: Gary.Theme; at: number }) {
   const { spacing, radius } = theme;
   const detail = [...new Set([track.artist, track.album].filter(Boolean))].join(" · ");
+  const contentWidth = width - 2 * spacing.section;
   return (
     <column width={width} padding={spacing.section} gap={spacing.section}>
       <row key="track">
         <Artwork path={track.artwork} radius={radius.control} />
-        <column key="text" gap={0} width={width - 2 * spacing.section - artworkSize - spacing.item}>
+        <column key="text" gap={0} width={contentWidth - artworkSize - spacing.item}>
           <text key="title" style="title" lines={1}>{track.title}</text>
           {detail ? <text key="detail" style="dim" lines={1}>{detail}</text> : null}
         </column>
       </row>
       <column key="playback" gap={spacing.section - 4}>
-        <Seek track={track} width={width - 2 * spacing.section} />
+        <Seek track={track} width={contentWidth} at={at} />
         <row key="controls" gap={spacing.section}>
           <spacer key="start" />
           <Control action="previous" glyph={"\u{F04AE}"} fontSize={22} />
@@ -83,6 +80,23 @@ function Player({ track, theme }: { track: Gary.Track; theme: Gary.Theme }) {
   );
 }
 
+function actionEffect(action: string, payload: Gary.ActionPayload, state: Gary.State) {
+  switch (action) {
+    case "seek": {
+      const duration = state.nowplaying?.track?.duration;
+      return typeof payload === "number" && duration ? host.nowplaying.seek(payload * duration) : undefined;
+    }
+    case "previous":
+      return host.nowplaying.previous();
+    case "toggle":
+      return host.nowplaying.toggle();
+    case "next":
+      return host.nowplaying.next();
+    default:
+      return undefined;
+  }
+}
+
 export default {
   surface: { attach: true, margins: { top: 4, right: 4 }, anchors: { top: true, right: true } },
 
@@ -90,13 +104,17 @@ export default {
     Stream.map((nowplaying) => nowplaying.track?.playing === true),
     Stream.changes,
     Stream.switchMap((playing) => (playing ? Stream.tick("1 second") : Stream.make(undefined))),
-    Stream.runForEach(() => Effect.sync(() => (now = Date.now()))),
+    Stream.runForEach(() =>
+      Effect.sync(() => {
+        now = Date.now();
+      }),
+    ),
   ),
 
   render(state) {
     const nowplaying = state.nowplaying;
     const { spacing } = state.theme;
-    if (nowplaying?.track) return <Player track={nowplaying.track} theme={state.theme} />;
+    if (nowplaying?.track) return <Player track={nowplaying.track} theme={state.theme} at={now} />;
     const message = nowplaying && !nowplaying.available ? nowplaying.reason ?? "Now playing is unavailable" : "Nothing playing";
     return (
       <column width={width} padding={spacing.section}>
@@ -106,10 +124,7 @@ export default {
   },
 
   onAction(action, payload, state) {
-    const duration = state.nowplaying?.track?.duration;
-    if (action === "seek" && typeof payload === "number" && duration) run(host.nowplaying.seek(payload * duration));
-    if (action === "previous") run(host.nowplaying.previous());
-    if (action === "toggle") run(host.nowplaying.toggle());
-    if (action === "next") run(host.nowplaying.next());
+    const effect = actionEffect(action, payload, state);
+    return effect?.pipe(Effect.catchTag("HostError", (error) => host.log(error.message)));
   },
 } satisfies Gary.Menu;

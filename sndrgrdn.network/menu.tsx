@@ -1,9 +1,17 @@
-import { Effect, Option, Schema, Stream, host as lifted, topic } from "gary:effect";
+import { Effect, Option, Schema, Semaphore, Stream, host, topic } from "gary:effect";
 import type { HostError } from "gary:effect";
 import { glyph } from "./glyph";
 
 type Spacing = Gary.Theme["spacing"];
 type Theme = Gary.Theme;
+type NamedWiFiNetwork = Omit<Gary.WiFiNetwork, "ssid"> & { readonly ssid: string };
+
+type Interaction =
+  | { readonly _tag: "Idle" }
+  | { readonly _tag: "PromptPassword"; readonly ssid: string }
+  | { readonly _tag: "ConfirmForget"; readonly ssid: string }
+  | { readonly _tag: "Connecting"; readonly ssid: string }
+  | { readonly _tag: "Forgetting"; readonly ssid: string };
 
 const width = 320;
 const rowHeight = 32;
@@ -13,61 +21,135 @@ const checkWidth = 20;
 const buttonSize = 28;
 const grey = "mix(foreground, #000000, 0.35)";
 
-const Address = Schema.Struct({ device: Schema.String, ip: Schema.String, gateway: Schema.String });
-const stored = Option.getOrNull(Schema.decodeUnknownOption(Address)(host.storage.get("address")));
+const AddressSchema = Schema.Struct({
+  device: Schema.String,
+  ip: Schema.String,
+  gateway: Schema.String,
+});
+type Address = typeof AddressSchema.Type;
+const decodeAddress = Schema.decodeUnknownOption(AddressSchema);
 
-let address: { ip: string; gateway: string } | null = stored;
-let busy: string | null = null;
-let secret: string | null = null;
-let forgetting: string | null = null;
+const idle: Interaction = { _tag: "Idle" };
+const networkGate = Semaphore.makeUnsafe(1);
+
+let address: Address | null = null;
+let interaction: Interaction = idle;
 let problem: string | null = null;
 
-function run(effect: Effect.Effect<unknown, HostError>) {
-  problem = null;
-  return effect.pipe(Effect.catchTag("HostError", (error) => Effect.sync(() => void (problem = error.message))));
+function isBusy(current: Interaction): boolean {
+  return current._tag === "Connecting" || current._tag === "Forgetting";
 }
 
-const scan = lifted.wifi.scan().pipe(
-  Effect.catchTag("HostError", (error) => Effect.sync(() => void (problem = error.message))),
-);
-
-const lookup = Effect.fn("Network.lookup")(function* (device: string) {
-  const [ip, gateway] = yield* Effect.all([
-    lifted.exec(["/usr/sbin/ipconfig", "getifaddr", device]),
-    lifted.exec(["/usr/sbin/ipconfig", "getoption", device, "router"]),
-  ]);
-  address = { ip: ip.stdout.trim() || "--", gateway: gateway.stdout.trim() || "--" };
-  yield* lifted.storage.set("address", { device, ...address });
-}, Effect.catchTag("HostError", () => Effect.sync(() => void (address = null))));
-
-function join(network: Gary.WiFiNetwork, password: string | null) {
-  const ssid = network.ssid ?? "";
-  secret = network.secure && !network.known && password === null ? ssid : null;
-  if (secret) return;
-  busy = ssid;
-  return run(lifted.wifi.join(ssid, password)).pipe(Effect.ensuring(Effect.sync(() => void (busy = null))));
-}
-
-function strongest(state: Gary.State) {
-  const best = new Map<string, Gary.WiFiNetwork>();
-  for (const network of state.wifi?.networks ?? []) {
-    if (network.ssid && (best.get(network.ssid)?.rssi ?? -Infinity) < network.rssi) best.set(network.ssid, network);
+function selectNetworks(wifi: Gary.WiFi | undefined): NamedWiFiNetwork[] {
+  const best = new Map<string, NamedWiFiNetwork>();
+  for (const network of wifi?.networks ?? []) {
+    if (!network.ssid) continue;
+    const existing = best.get(network.ssid);
+    if (!existing || existing.rssi < network.rssi) {
+      best.set(network.ssid, { ...network, ssid: network.ssid });
+    }
   }
-  const current = state.wifi?.ssid;
-  return [...best.values()].sort((a, b) =>
-    Number(b.ssid === current) - Number(a.ssid === current) || Number(b.known) - Number(a.known) || b.rssi - a.rssi,
+  const current = wifi?.ssid;
+  return [...best.values()].sort(
+    (a, b) =>
+      Number(b.ssid === current) - Number(a.ssid === current) ||
+      Number(b.known) - Number(a.known) ||
+      b.rssi - a.rssi,
   );
 }
 
-function status(wifi: Gary.WiFi | undefined) {
+function wifiStatus(wifi: Gary.WiFi | undefined): string | null {
   if (!wifi?.available) return "No adapter";
   if (!wifi.power) return "Turned off";
   if (!wifi.connected) return "Not connected";
   return null;
 }
 
-function rowRadius({ radius, spacing }: Theme) {
+function rowRadius({ radius, spacing }: Theme): number {
   return Math.max(0, radius.surface - spacing.item);
+}
+
+function run(effect: Effect.Effect<unknown, HostError>) {
+  return Effect.sync(() => {
+    problem = null;
+  }).pipe(
+    Effect.andThen(effect),
+    Effect.catchTag("HostError", (error) =>
+      Effect.sync(() => {
+        problem = error.message;
+      }),
+    ),
+    Effect.asVoid,
+  );
+}
+
+const scan = run(host.wifi.scan());
+
+const loadStoredAddress = Effect.gen(function* () {
+  const stored = yield* host.storage.get("address");
+  const decoded = decodeAddress(stored);
+  if (Option.isSome(decoded)) address = decoded.value;
+}).pipe(Effect.catchTag("HostError", () => Effect.void));
+
+const lookupAddress = Effect.fn("Network.lookupAddress")(function* (device: string) {
+  const [ip, gateway] = yield* Effect.all(
+    [
+      host.exec(["/usr/sbin/ipconfig", "getifaddr", device]),
+      host.exec(["/usr/sbin/ipconfig", "getoption", device, "router"]),
+    ],
+    { concurrency: "unbounded" },
+  );
+  const next: Address = {
+    device,
+    ip: ip.status === 0 && ip.stdout.trim() ? ip.stdout.trim() : "--",
+    gateway: gateway.status === 0 && gateway.stdout.trim() ? gateway.stdout.trim() : "--",
+  };
+  address = next;
+  yield* host.storage.set("address", next).pipe(Effect.ignore);
+}, Effect.catchTag("HostError", () =>
+  Effect.sync(() => {
+    address = null;
+  }),
+));
+
+const trackAddress = Effect.gen(function* () {
+  yield* loadStoredAddress;
+  yield* topic("wifi").pipe(
+    Stream.map((wifi) => (wifi.connected && wifi.interface ? wifi.interface : null)),
+    Stream.changes,
+    Stream.switchMap((device) =>
+      Stream.fromEffect(
+        Effect.suspend(() => {
+          if (address?.device !== device) address = null;
+          return device ? lookupAddress(device) : Effect.void;
+        }),
+      ),
+    ),
+    Stream.runDrain,
+  );
+});
+
+function runNetworkMutation(next: Extract<Interaction, { _tag: "Connecting" | "Forgetting" }>, effect: Effect.Effect<unknown, HostError>) {
+  return networkGate.withPermitsIfAvailable(1)(
+    Effect.sync(() => {
+      interaction = next;
+    }).pipe(
+      Effect.andThen(run(effect)),
+      Effect.ensuring(
+        Effect.sync(() => {
+          interaction = idle;
+        }),
+      ),
+    ),
+  ).pipe(Effect.asVoid);
+}
+
+function joinNetwork(network: NamedWiFiNetwork, password: string | null) {
+  if (network.secure && !network.known && password === null) {
+    interaction = { _tag: "PromptPassword", ssid: network.ssid };
+    return;
+  }
+  return runNetworkMutation({ _tag: "Connecting", ssid: network.ssid }, host.wifi.join(network.ssid, password));
 }
 
 function Divider({ name, theme }: { name: string; theme: Theme }) {
@@ -112,7 +194,7 @@ function Detail({ label, value, width }: { label: string; value: string; width: 
   );
 }
 
-function details(wifi: Gary.WiFi, spacing: Spacing) {
+function Details({ wifi, spacing }: { wifi: Gary.WiFi; spacing: Spacing }) {
   const cell = (width - 5 * spacing.item) / 2;
   const rows: [string, string][] = [
     ["Signal", wifi.rssi == null ? "--" : `${wifi.rssi} dBm`],
@@ -129,17 +211,22 @@ function details(wifi: Gary.WiFi, spacing: Spacing) {
   );
 }
 
-function Network({ network, state }: { network: Gary.WiFiNetwork; state: Gary.State }) {
-  const { spacing } = state.theme;
-  const ssid = network.ssid ?? "";
-  const current = ssid === state.wifi?.ssid;
-  const pending = busy === ssid;
+function NetworkRow({ network, current, theme }: { network: NamedWiFiNetwork; current: boolean; theme: Theme }) {
+  const { spacing } = theme;
+  const { ssid } = network;
+  const pendingStatus =
+    interaction._tag === "Connecting" && interaction.ssid === ssid
+      ? "Connecting…"
+      : interaction._tag === "Forgetting" && interaction.ssid === ssid
+        ? "Forgetting…"
+        : null;
+  const pending = pendingStatus !== null;
   return (
     <row
       key={ssid}
       height={rowHeight}
       padding={[0, spacing.item]}
-      radius={rowRadius(state.theme)}
+      radius={rowRadius(theme)}
       action={`join:${ssid}`}
       rightAction={network.known ? `options:${ssid}` : undefined}
       tooltip={network.known ? "Right-click to forget" : undefined}
@@ -161,13 +248,17 @@ function Network({ network, state }: { network: Gary.WiFiNetwork; state: Gary.St
       </text>
       <text key="name" color="foreground" font={current ? "strong" : undefined}>{ssid}</text>
       <spacer />
-      {pending ? <text key="status" color="dim">{busy === forgetting ? "Forgetting…" : "Connecting…"}</text> : current ? <text key="status" color="dim">Connected</text> : null}
+      {pendingStatus ? (
+        <text key="status" color="dim">{pendingStatus}</text>
+      ) : current ? (
+        <text key="status" color="dim">Connected</text>
+      ) : null}
       {network.secure ? <text key="lock" font="icon" fontSize={10} width={10} align="center" color="dim">{"\u{F033E}"}</text> : null}
     </row>
   );
 }
 
-function list(state: Gary.State) {
+function NetworkList({ state }: { state: Gary.State }) {
   const { spacing } = state.theme;
   if (state.wifi?.location !== "authorized") {
     return (
@@ -177,23 +268,30 @@ function list(state: Gary.State) {
       </row>
     );
   }
-  if (!state.wifi?.networks && !problem) return <text key="scanning" color="dim" height={rowHeight} padding={[0, spacing.item]}>Scanning Wi‑Fi…</text>;
-  const found = strongest(state);
+  if (!state.wifi?.networks && !problem) {
+    return <text key="scanning" color="dim" height={rowHeight} padding={[0, spacing.item]}>Scanning Wi‑Fi…</text>;
+  }
+  const found = selectNetworks(state.wifi);
   const known = found.filter((network) => network.known);
   const other = found.filter((network) => !network.known);
-  const rows = (each: Gary.WiFiNetwork) => {
-    const row = <Network network={each} state={state} />;
-    if (forgetting === each.ssid) {
+  const rows = (network: NamedWiFiNetwork) => {
+    const row = <NetworkRow network={network} current={network.ssid === state.wifi?.ssid} theme={state.theme} />;
+    if (interaction._tag === "ConfirmForget" && interaction.ssid === network.ssid) {
       return [
         row,
-        <row key="forget" height={rowHeight} padding={[0, spacing.item]} radius={rowRadius(state.theme)} action={`forget:${forgetting}`} hovered={{ background: "hover" }} width={width - 2 * spacing.item}>
+        <row key="forget" height={rowHeight} padding={[0, spacing.item]} radius={rowRadius(state.theme)} action={`forget:${network.ssid}`} hovered={{ background: "hover" }} width={width - 2 * spacing.item}>
           <text key="icon" font="icon" fontSize={15} width={checkWidth} align="center" y={0.5} color="dim">{"\u{F0377}"}</text>
           <text key="text">Forget This Network</text>
         </row>,
       ];
     }
-    if (secret !== each.ssid) return [row];
-    return [row, <input key="password" placeholder={`Password for ${secret}`} submit="password" width={width - 2 * spacing.item} height={rowHeight} padding={[0, 2 * spacing.item + checkWidth]} />];
+    if (interaction._tag === "PromptPassword" && interaction.ssid === network.ssid) {
+      return [
+        row,
+        <input key="password" placeholder={`Password for ${network.ssid}`} submit="password" width={width - 2 * spacing.item} height={rowHeight} padding={[0, 2 * spacing.item + checkWidth]} />,
+      ];
+    }
+    return [row];
   };
   return (
     <scroll key="networks" height={visibleRows * rowHeight} gap={0}>
@@ -208,24 +306,14 @@ function list(state: Gary.State) {
 export default {
   surface: { attach: true, anchors: { top: true, right: true }, margins: { top: 4, right: 4 } },
 
-  effect: Effect.all([
-    scan,
-    topic("wifi").pipe(
-      Stream.map((wifi) => (wifi.connected && wifi.interface ? wifi.interface : null)),
-      Stream.changes,
-      Stream.runForEach((device) => {
-        if (device !== stored?.device) address = null;
-        return device ? lookup(device) : Effect.void;
-      }),
-    ),
-  ], { concurrency: "unbounded" }),
+  effect: Effect.all([scan, trackAddress], { concurrency: "unbounded", discard: true }),
 
   render(state) {
     const { theme } = state;
     const { spacing } = theme;
     const wifi = state.wifi;
     const on = wifi?.power === true;
-    const label = status(wifi);
+    const label = wifiStatus(wifi);
     return (
       <column width={width} padding={spacing.item} gap={spacing.item}>
         <row key="hero" height={rowHeight + 2 * spacing.item} padding={[0, spacing.item]}>
@@ -244,27 +332,45 @@ export default {
             {wifi?.available ? <Switch on={on} action="power" tooltip={on ? "Turn Wi‑Fi off" : "Turn Wi‑Fi on"} /> : null}
           </row>
         </row>
-        {wifi?.connected ? details(wifi, spacing) : null}
+        {wifi?.connected ? <Details wifi={wifi} spacing={spacing} /> : null}
         <Divider name="divider" theme={theme} />
-        {on ? list(state) : <text key="off" color="dim" height={rowHeight} padding={[0, spacing.item]}>Turn Wi‑Fi on to see networks</text>}
+        {on ? <NetworkList state={state} /> : <text key="off" color="dim" height={rowHeight} padding={[0, spacing.item]}>Turn Wi‑Fi on to see networks</text>}
         {problem ? <text key="problem" style="bad" fontSize={11} padding={[0, spacing.item]}>{problem}</text> : null}
       </column>
     );
   },
 
   onAction(action, payload, state) {
-    if (action === "speedtest") return lifted.show("speedtest").pipe(Effect.andThen(lifted.hide()));
-    if (action === "power") return run(lifted.wifi.setPower(state.wifi?.power !== true)).pipe(Effect.andThen(Effect.delay(scan, "2 seconds")));
-    if (action === "location") return run(lifted.wifi.requestLocation());
-    if (action.startsWith("options:")) return void (forgetting = forgetting === action.slice(8) ? null : action.slice(8));
-    if (action.startsWith("forget:")) {
-      if (busy) return;
-      busy = action.slice(7);
-      return run(lifted.wifi.forget(busy)).pipe(Effect.ensuring(Effect.sync(() => void (busy = forgetting = null))));
+    if (action === "speedtest") return run(host.show("speedtest").pipe(Effect.andThen(host.hide())));
+    if (action === "power") {
+      const nextPower = state.wifi?.power !== true;
+      if (!nextPower && !isBusy(interaction)) interaction = idle;
+      return run(
+        host.wifi.setPower(nextPower).pipe(
+          Effect.andThen(nextPower ? Effect.delay(host.wifi.scan(), "2 seconds") : Effect.void),
+        ),
+      );
     }
-    const ssid = action.startsWith("join:") ? action.slice(5) : action === "password" ? secret : null;
-    const network = strongest(state).find((each) => each.ssid === ssid);
-    if (!network || network.ssid === state.wifi?.ssid || busy) return;
-    return join(network, action === "password" && typeof payload === "string" ? payload : null);
+    if (action === "location") return run(host.wifi.requestLocation());
+    if (action.startsWith("options:")) {
+      if (isBusy(interaction)) return;
+      const ssid = action.slice(8);
+      interaction = interaction._tag === "ConfirmForget" && interaction.ssid === ssid ? idle : { _tag: "ConfirmForget", ssid };
+      return;
+    }
+    if (action.startsWith("forget:")) {
+      if (isBusy(interaction)) return;
+      const ssid = action.slice(7);
+      return runNetworkMutation({ _tag: "Forgetting", ssid }, host.wifi.forget(ssid));
+    }
+    const ssid = action.startsWith("join:")
+      ? action.slice(5)
+      : action === "password" && interaction._tag === "PromptPassword"
+        ? interaction.ssid
+        : null;
+    if (!ssid || isBusy(interaction)) return;
+    const network = selectNetworks(state.wifi).find((each) => each.ssid === ssid);
+    if (!network || network.ssid === state.wifi?.ssid) return;
+    return joinNetwork(network, action === "password" && typeof payload === "string" ? payload : null);
   },
 } satisfies Gary.Menu;
