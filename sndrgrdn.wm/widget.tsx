@@ -32,6 +32,8 @@ export default {
 
   onAction(action) {
     if (action === "menu") return host.toggle();
-    Effect.runFork(host.exec(["gary-wm", "workspace", action]));
+    return host.exec(["gary-wm", "workspace", action]).pipe(
+      Effect.catchTag("HostError", (error) => host.log(`workspace ${action} failed: ${error.message}`)),
+    );
   },
 } satisfies Gary.BarWidget;
