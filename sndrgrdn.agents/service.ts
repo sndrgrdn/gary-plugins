@@ -1,26 +1,48 @@
-import { Effect, Option, Schema, Stream, fetch, host, topic } from "gary:effect";
+import { Deferred, Effect, Option, Ref, Schema, Scope, Stream, fetch, host, topic } from "gary:effect";
 import { providerIds, type Problem, type Provider, type ProviderId, type Window } from "./topic";
 import {
   ClaudeCredentials,
   ClaudeUsage,
+  DisabledProviders,
   GrokAuth,
   GrokBilling,
   OAuthToken,
-  OpenCodeCredential,
   OpenCodeGoUsage,
   OpenIdConfiguration,
+  StoredUsage,
+  buildInitialProviders,
   capitalize,
-  clock,
   claudeWindows,
+  clock,
   codexReply,
   codexWindows,
+  decodeOpenCodeAuthFileKey,
+  decodeOpenCodeKey,
+  grokWindows,
+  isExpired,
+  isProviderBackingOff,
+  isProviderEnabled,
+  mergeClaudeCredentials,
+  mergeGrokAuth,
   openCodeGoWindows,
-  periodLabel,
+  parseClaudeAccount,
   time,
+  type GrokAuthEntry,
 } from "./usage";
 
 type Usage = { plan: string | null; windows: Window[] };
-type Collector = { id: ProviderId; name: string; collect: Effect.Effect<Usage, Problem> };
+type Collector = { readonly id: ProviderId; readonly name: string; readonly collect: Effect.Effect<Usage, Problem> };
+type RefreshState =
+  | { readonly _tag: "Idle" }
+  | { readonly _tag: "InFlight"; readonly gate: Deferred.Deferred<void> };
+type ServiceState = {
+  readonly providers: readonly Provider[];
+  readonly checkedAt: number;
+  readonly refresh: RefreshState;
+};
+type RefreshClaim =
+  | { readonly kind: "join"; readonly gate: Deferred.Deferred<void> }
+  | { readonly kind: "run"; readonly targets: readonly Collector[] };
 
 const signedOut = (message: string): Problem => ({ kind: "signed-out", message });
 const unavailable = (message: string): Problem => ({ kind: "unavailable", message });
@@ -52,7 +74,8 @@ const codexMessages = [
 ];
 const codexScript = `command -v codex >/dev/null || exit 127; { printf '%s\\n' ${codexMessages.map((message) => `'${JSON.stringify(message)}'`).join(" ")}; exec tail -f /dev/null; } | codex -s read-only -a on-request app-server 2>/dev/null`;
 
-const expired = (expiresAt: number) => expiresAt <= Date.now() + expiryMargin;
+const period = 5 * 60_000;
+const staleAfter = 60_000;
 
 const request = Effect.fn("Agents.request")(function* (url: string, options: Gary.FetchOptions, signIn: string) {
   const response = yield* fetch(url, options).pipe(Effect.mapError((error) => unavailable(error.message)));
@@ -62,7 +85,8 @@ const request = Effect.fn("Agents.request")(function* (url: string, options: Gar
   return response.text;
 });
 
-const exec = (argv: string[], options?: Gary.ExecOptions) => host.exec(argv, options).pipe(Effect.mapError((error) => unavailable(error.message)));
+const exec = (argv: string[], options?: Gary.ExecOptions) =>
+  host.exec(argv, options).pipe(Effect.mapError((error) => unavailable(error.message)));
 
 const renew = Effect.fn("Agents.renew")(function* (url: string, options: Gary.FetchOptions, signIn: string) {
   const body = yield* request(url, { ...options, method: "POST" }, signIn);
@@ -83,8 +107,8 @@ const readClaude = Effect.gen(function* () {
 
 const writeClaude = Effect.fn("Agents.writeClaude")(function* (text: string) {
   const attributes = yield* exec(["security", "find-generic-password", "-s", claudeKeychainItem]);
-  const account = /"acct"<blob>="([^"]*)"/.exec(attributes.stdout)?.[1];
-  if (account === undefined) return yield* Effect.fail(unavailable("Claude Code's keychain item has no account"));
+  const account = parseClaudeAccount(attributes.stdout);
+  if (account === null) return yield* Effect.fail(unavailable("Claude Code's keychain item has no account"));
   const password = hex(text);
   const command = `add-generic-password -U -a "${account}" -s "${claudeKeychainItem}" -X "${password}"\n`;
   const result =
@@ -97,7 +121,7 @@ const writeClaude = Effect.fn("Agents.writeClaude")(function* (text: string) {
 
 const refreshClaude = Effect.gen(function* () {
   const { text, credentials } = yield* readClaude;
-  if (!expired(credentials.expiresAt)) return credentials;
+  if (!isExpired(credentials.expiresAt, Date.now(), expiryMargin)) return credentials;
   if (!credentials.refreshToken) return yield* Effect.fail(signedOut(claudeSignIn));
   const token = yield* renew(
     "https://platform.claude.com/v1/oauth/token",
@@ -112,34 +136,33 @@ const refreshClaude = Effect.gen(function* () {
     },
     claudeSignIn,
   );
-  const stored = JSON.parse(text);
-  const now = Date.now();
-  stored.claudeAiOauth = {
-    ...stored.claudeAiOauth,
-    accessToken: token.access_token,
-    refreshToken: token.refresh_token ?? credentials.refreshToken,
-    expiresAt: now + token.expires_in * 1000,
-    ...(token.refresh_token_expires_in ? { refreshTokenExpiresAt: now + token.refresh_token_expires_in * 1000 } : {}),
-  };
-  yield* writeClaude(JSON.stringify(stored));
+  const updated = mergeClaudeCredentials(text, credentials, token, Date.now());
+  if (updated === null) return yield* Effect.fail(unavailable("Claude Code's credentials are unreadable"));
+  yield* writeClaude(updated);
   return { ...credentials, accessToken: token.access_token };
 });
 
-const lockClaude = Effect.gen(function* () {
+const tryLockClaude = Effect.gen(function* () {
   if (yield* host.mkdir(claudeLock)) return true;
   const lock = (yield* host.list(claudeFolder)).find((entry) => entry.name === claudeLockName);
   if (!lock || lock.modified > Date.now() - claudeLockStale) return false;
   yield* host.remove(claudeLock);
   return yield* host.mkdir(claudeLock);
-}).pipe(Effect.mapError((error) => unavailable(error.message)));
+}).pipe(
+  Effect.mapError((error) => unavailable(error.message)),
+  Effect.filterOrFail((locked) => locked, () => unavailable("Claude Code is refreshing its token")),
+);
+
+const acquireClaudeLock = Effect.acquireRelease(tryLockClaude, () => Effect.ignore(host.remove(claudeLock)));
 
 const claudeToken = Effect.gen(function* () {
   const { credentials } = yield* readClaude;
-  if (!expired(credentials.expiresAt)) return credentials;
-  return yield* Effect.acquireUseRelease(
-    lockClaude,
-    (locked) => (locked ? refreshClaude : Effect.fail(unavailable("Claude Code is refreshing its token"))),
-    (locked) => (locked ? Effect.ignore(host.remove(claudeLock)) : Effect.void),
+  if (!isExpired(credentials.expiresAt, Date.now(), expiryMargin)) return credentials;
+  return yield* Effect.scoped(
+    Effect.gen(function* () {
+      yield* acquireClaudeLock;
+      return yield* refreshClaude;
+    }),
   );
 });
 
@@ -169,7 +192,7 @@ const codex = Effect.gen(function* () {
   return { plan: limits?.planType ? capitalize(limits.planType) : null, windows: limits ? codexWindows(limits) : [] };
 });
 
-const refreshGrok = Effect.fn("Agents.refreshGrok")(function* (text: string, id: string, entry: typeof GrokAuth.Type[string]) {
+const refreshGrok = Effect.fn("Agents.refreshGrok")(function* (text: string, id: string, entry: GrokAuthEntry) {
   if (!entry.refresh_token || !entry.oidc_issuer || !entry.oidc_client_id) return yield* Effect.fail(signedOut(grokSignIn));
   const discovery = yield* request(`${entry.oidc_issuer}/.well-known/openid-configuration`, {}, grokSignIn);
   const configuration = yield* Schema.decodeUnknownEffect(OpenIdConfiguration)(discovery).pipe(
@@ -186,14 +209,9 @@ const refreshGrok = Effect.fn("Agents.refreshGrok")(function* (text: string, id:
     },
     grokSignIn,
   );
-  const stored = JSON.parse(text);
-  stored[id] = {
-    ...stored[id],
-    key: token.access_token,
-    refresh_token: token.refresh_token ?? entry.refresh_token,
-    expires_at: new Date(Date.now() + token.expires_in * 1000).toISOString(),
-  };
-  yield* host.writeFile(grokAuthFile, JSON.stringify(stored, null, 2)).pipe(Effect.mapError((error) => unavailable(error.message)));
+  const updated = mergeGrokAuth(text, id, entry, token, Date.now());
+  if (updated === null) return yield* Effect.fail(unavailable("grok's credentials are unreadable"));
+  yield* host.writeFile(grokAuthFile, updated).pipe(Effect.mapError((error) => unavailable(error.message)));
   return token.access_token;
 });
 
@@ -205,7 +223,7 @@ const readGrok = Effect.gen(function* () {
   const [id, entry] = entries.find(([, each]) => each.auth_mode === "oidc") ?? entries[0] ?? [];
   if (!id || !entry?.key) return yield* Effect.fail(signedOut(grokSignIn));
   const expires = time(entry.expires_at);
-  return { text, id, entry, key: entry.key, expired: expires !== null && expired(expires) };
+  return { text, id, entry, key: entry.key, expired: expires !== null && isExpired(expires, Date.now(), expiryMargin) };
 });
 
 const grokKey = Effect.gen(function* () {
@@ -232,38 +250,17 @@ const grok = Effect.gen(function* () {
     grokSignIn,
   );
   const { config } = yield* Schema.decodeUnknownEffect(GrokBilling)(body).pipe(Effect.mapError(() => unavailable("Unexpected billing response")));
-  const start = time(config.currentPeriod.start);
-  const resetsAt = time(config.currentPeriod.end);
-  const window: Window = {
-    label: periodLabel(config.currentPeriod.type),
-    percent: config.creditUsagePercent,
-    resetsAt,
-    period: start !== null && resetsAt !== null ? resetsAt - start : null,
-  };
-  return { plan: null, windows: [window] };
+  return { plan: null, windows: grokWindows(config) };
 });
 
-const decodeOpenCodeKey = (text: string) =>
-  Option.match(Schema.decodeUnknownOption(OpenCodeCredential)(text.trim()), {
-    onNone: () => null,
-    onSome: (credential) => {
-      if (credential.type === "oauth") return credential.expires && expired(credential.expires) ? null : (credential.access ?? null);
-      return credential.key ?? null;
-    },
-  });
-
 const openCodeKeyFromAuthFile = host.readFile(openCodeAuthFile).pipe(
-  Effect.map((text) => {
-    const entries = Option.getOrNull(Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)))(text));
-    const entry = entries?.["opencode-go"] ?? entries?.["opencode"];
-    return entry ? decodeOpenCodeKey(JSON.stringify(entry)) : null;
-  }),
+  Effect.map((text) => decodeOpenCodeAuthFileKey(text, Date.now(), expiryMargin)),
   Effect.orElseSucceed(() => null),
 );
 
 const openCodeKey = Effect.gen(function* () {
   const result = yield* exec(["/bin/sh", "-c", openCodeScript]);
-  const key = result.status === 0 ? decodeOpenCodeKey(result.stdout) : null;
+  const key = result.status === 0 ? decodeOpenCodeKey(result.stdout, Date.now(), expiryMargin) : null;
   if (key) return key;
   const fallback = yield* openCodeKeyFromAuthFile;
   if (fallback) return fallback;
@@ -285,117 +282,168 @@ const openCodeGo = Effect.gen(function* () {
   return { plan: null, windows: openCodeGoWindows(usage) };
 });
 
-const collectors: Collector[] = [
+const collectors: readonly Collector[] = [
   { id: "claude", name: "Claude", collect: claude },
   { id: "codex", name: "Codex", collect: codex },
   { id: "grok", name: "Grok", collect: grok },
   { id: "opencode-go", name: "OpenCode Go", collect: openCodeGo },
 ];
 
-const period = 5 * 60_000;
-const staleAfter = 60_000;
-const Stored = Schema.Struct({
-  checkedAt: Schema.Finite,
-  providers: Schema.Array(
-    Schema.Struct({
-      id: Schema.Literals(providerIds),
-      plan: Schema.NullOr(Schema.String),
-      windows: Schema.mutable(
-        Schema.Array(Schema.Struct({ label: Schema.String, percent: Schema.Finite, resetsAt: Schema.NullOr(Schema.Finite), period: Schema.NullOr(Schema.Finite) })),
-      ),
-      fetchedAt: Schema.NullOr(Schema.Finite),
-      problem: Schema.NullOr(Schema.Struct({ kind: Schema.Literals(["signed-out", "unavailable", "rate-limited"]), message: Schema.String, retryAt: Schema.optional(Schema.Finite) })),
-    }),
-  ),
+let stateRef: Ref.Ref<ServiceState> | null = null;
+let pluginScope: Scope.Scope | null = null;
+
+const logMessage = (message: string) => Effect.ignore(host.log(message));
+
+const readStorage = (key: string) =>
+  host.storage.get(key).pipe(
+    Effect.catchTag("HostError", (error) => logMessage(`reading storage ${key} failed: ${error.message}`).pipe(Effect.as(undefined))),
+  );
+
+const getState: Effect.Effect<Ref.Ref<ServiceState>> = Effect.gen(function* () {
+  if (stateRef !== null) return stateRef;
+  const [rawUsage, rawDisabled] = yield* Effect.all([readStorage("usage"), readStorage("disabled")]);
+  if (stateRef !== null) return stateRef;
+  const stored = Option.getOrNull(Schema.decodeUnknownOption(StoredUsage)(rawUsage));
+  const disabled = Option.getOrElse(Schema.decodeUnknownOption(DisabledProviders)(rawDisabled), (): readonly ProviderId[] => []);
+  const ref = yield* Ref.make<ServiceState>({
+    providers: buildInitialProviders(collectors, stored?.providers, disabled),
+    checkedAt: stored?.checkedAt ?? 0,
+    refresh: { _tag: "Idle" },
+  });
+  stateRef = ref;
+  return ref;
 });
 
-const Disabled = Schema.Array(Schema.Literals(providerIds));
+const publishProviders = (providers: readonly Provider[], label = "state") =>
+  host.publish({ providers: [...providers] }).pipe(
+    Effect.catchTag("HostError", (error) => logMessage(`publishing ${label} failed: ${error.message}`)),
+  );
 
-const stored = Option.getOrNull(Schema.decodeUnknownOption(Stored)(Effect.runSync(host.storage.get("usage"))));
-const disabled = Option.getOrElse(Schema.decodeUnknownOption(Disabled)(Effect.runSync(host.storage.get("disabled"))), (): readonly ProviderId[] => []);
-let providers: Provider[] = collectors.map(({ id, name }) => ({
-  id,
-  name,
-  enabled: !disabled.includes(id),
-  plan: null,
-  windows: [],
-  fetchedAt: null,
-  problem: null,
-  ...stored?.providers.find((provider) => provider.id === id),
-}));
-const enabled = (id: ProviderId) => providers.some((provider) => provider.id === id && provider.enabled);
-let checkedAt = stored?.checkedAt ?? 0;
-let refreshing = false;
+const currentTopic = Effect.gen(function* () {
+  const ref = yield* getState;
+  const { providers } = yield* Ref.get(ref);
+  return { providers: [...providers] };
+});
 
-const publish = Effect.suspend(() => host.publish({ providers }));
-const save = Effect.suspend(() =>
-  host.storage.set("usage", { checkedAt, providers: providers.map(({ enabled: _, ...provider }) => provider) }),
-);
-const saveDisabled = Effect.suspend(() =>
-  host.storage.set("disabled", providers.filter((provider) => !provider.enabled).map((provider) => provider.id)),
-);
+const saveUsage = Effect.gen(function* () {
+  const ref = yield* getState;
+  const { checkedAt, providers } = yield* Ref.get(ref);
+  yield* host.storage
+    .set("usage", { checkedAt, providers: providers.map(({ enabled: _, ...provider }) => provider) })
+    .pipe(Effect.catchTag("HostError", (error) => logMessage(`saving usage failed: ${error.message}`)));
+});
 
-const collect = ({ id, name, collect }: Collector) =>
-  collect.pipe(
-    Effect.tapError((problem) => Effect.ignore(host.log(`${name}: ${problem.message}`))),
+const saveDisabled = (providers: readonly Provider[]) =>
+  host.storage
+    .set(
+      "disabled",
+      providers.filter((provider) => !provider.enabled).map((provider) => provider.id),
+    )
+    .pipe(Effect.catchTag("HostError", (error) => logMessage(`saving disabled failed: ${error.message}`)));
+
+const collect = ({ id, name, collect: run }: Collector) =>
+  run.pipe(
+    Effect.tapError((problem) => logMessage(`${name}: ${problem.message}`)),
     Effect.match({
       onSuccess: (usage) => (provider: Provider): Provider => ({ ...provider, ...usage, fetchedAt: Date.now(), problem: null }),
       onFailure: (problem) => (provider: Provider): Provider => ({ ...provider, problem }),
     }),
-    Effect.flatMap((change) => {
-      providers = providers.map((provider) => (provider.id === id ? change(provider) : provider));
-      return publish;
-    }),
-    Effect.catch((error) => Effect.ignore(host.log(`publishing ${name} failed: ${error.message}`))),
+    Effect.flatMap((update) =>
+      Effect.gen(function* () {
+        const ref = yield* getState;
+        const { providers } = yield* Ref.updateAndGet(ref, (state) => ({
+          ...state,
+          providers: state.providers.map((provider) => (provider.id === id ? update(provider) : provider)),
+        }));
+        yield* publishProviders(providers, name);
+      }),
+    ),
   );
 
-const backingOff = (id: ProviderId) =>
-  providers.some((provider) => provider.id === id && (provider.problem?.retryAt ?? 0) > Date.now());
-
-const refresh = Effect.suspend(() => {
-  if (refreshing) return Effect.void;
-  refreshing = true;
-  checkedAt = Date.now();
-  return Effect.forEach(collectors.filter(({ id }) => enabled(id) && !backingOff(id)), collect, { concurrency: "unbounded", discard: true }).pipe(
-    Effect.andThen(Effect.ignore(save)),
-    Effect.ensuring(Effect.sync(() => void (refreshing = false))),
-    Effect.uninterruptible,
+const refresh = Effect.gen(function* () {
+  const ref = yield* getState;
+  const gate = yield* Deferred.make<void>();
+  const now = Date.now();
+  const claim = yield* Ref.modify(ref, (state): readonly [RefreshClaim, ServiceState] => {
+    if (state.refresh._tag === "InFlight") {
+      return [{ kind: "join", gate: state.refresh.gate }, state];
+    }
+    const targets = collectors.filter(({ id }) => isProviderEnabled(state.providers, id) && !isProviderBackingOff(state.providers, id, now));
+    return [{ kind: "run", targets }, { ...state, checkedAt: now, refresh: { _tag: "InFlight", gate } }];
+  });
+  if (claim.kind === "join") return yield* Deferred.await(claim.gate);
+  yield* Effect.forEach(claim.targets, collect, { concurrency: "unbounded", discard: true }).pipe(
+    Effect.andThen(saveUsage),
+    Effect.ensuring(
+      Ref.update(ref, (state): ServiceState => (state.refresh._tag === "InFlight" && state.refresh.gate === gate ? { ...state, refresh: { _tag: "Idle" } } : state)).pipe(
+        Effect.andThen(Deferred.succeed(gate, undefined)),
+      ),
+    ),
   );
 });
 
-const setEnabled = (id: string, on: boolean) =>
+const setEnabled = (id: string, change: boolean | "toggle") =>
   Effect.gen(function* () {
     const collector = collectors.find((each) => each.id === id);
     if (!collector) return yield* Effect.fail(new Error(`Unknown provider ${id}; use one of ${providerIds.join(", ")}`));
-    providers = providers.map((provider) => (provider.id === id ? { ...provider, enabled: on } : provider));
-    yield* Effect.ignore(saveDisabled);
-    yield* Effect.ignore(publish);
-    if (on && !backingOff(collector.id)) yield* Effect.forkDetach(Effect.andThen(collect(collector), Effect.ignore(save)));
-    return { providers };
+    const ref = yield* getState;
+    const now = Date.now();
+    const { providers, shouldCollect } = yield* Ref.modify(ref, (state) => {
+      const current = state.providers.find((provider) => provider.id === collector.id);
+      const nextEnabled = change === "toggle" ? !(current?.enabled ?? true) : change;
+      const providers = state.providers.map((provider) => (provider.id === collector.id ? { ...provider, enabled: nextEnabled } : provider));
+      const shouldCollect = nextEnabled && !isProviderBackingOff(providers, collector.id, now);
+      return [{ providers, shouldCollect }, { ...state, providers }];
+    });
+    yield* saveDisabled(providers);
+    yield* publishProviders(providers, collector.name);
+    if (shouldCollect) {
+      const task = collect(collector).pipe(Effect.andThen(saveUsage));
+      yield* pluginScope !== null ? Effect.forkIn(task, pluginScope) : Effect.forkDetach(task);
+    }
+    return { providers: [...providers] };
   });
 
-const poll = Effect.suspend(() => {
+const poll = Effect.gen(function* () {
+  const ref = yield* getState;
+  const { checkedAt } = yield* Ref.get(ref);
   const wait = checkedAt + period - Date.now();
-  return wait > 0 ? Effect.sleep(wait) : refresh;
+  if (wait > 0) yield* Effect.sleep(wait);
+  else yield* refresh;
 }).pipe(Effect.forever);
 
 export default {
-  effect: Effect.andThen(
-    Effect.ignore(publish),
-    topic("session").pipe(
+  effect: Effect.gen(function* () {
+    const scope = yield* Effect.scope;
+    pluginScope = scope;
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        if (pluginScope === scope) pluginScope = null;
+      }),
+    );
+    const ref = yield* getState;
+    const { providers } = yield* Ref.get(ref);
+    yield* publishProviders(providers);
+    yield* topic("session").pipe(
       Stream.map((session) => session.locked),
       Stream.changes,
       Stream.switchMap((locked) => (locked ? Stream.empty : Stream.fromEffect(poll))),
       Stream.runDrain,
-    ),
-  ),
+    );
+  }),
 
   methods: {
     enable: (id: string) => setEnabled(id, true),
     disable: (id: string) => setEnabled(id, false),
-    toggle: (id: string) => setEnabled(id, !enabled(id as ProviderId)),
-    refresh: () => Effect.map(refresh, () => ({ providers })),
-    refreshIfStale: () => Effect.map(Date.now() - checkedAt < staleAfter ? Effect.void : refresh, () => ({ providers })),
-    state: () => ({ providers }),
+    toggle: (id: string) => setEnabled(id, "toggle"),
+    refresh: () => refresh.pipe(Effect.andThen(currentTopic)),
+    refreshIfStale: () =>
+      Effect.gen(function* () {
+        const ref = yield* getState;
+        const { checkedAt } = yield* Ref.get(ref);
+        if (Date.now() - checkedAt >= staleAfter) yield* refresh;
+        return yield* currentTopic;
+      }),
+    state: () => currentTopic,
   },
 } satisfies Gary.Service;

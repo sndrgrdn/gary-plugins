@@ -6,6 +6,9 @@ type Leaf = { label: string; icon: string; command: Command; confirm?: string; s
 type Branch = { label: string; icon: string; rows: (status: Topic) => Row[] };
 type Row = Leaf | Branch;
 type Theme = Gary.Theme;
+type MenuView =
+  | { readonly _tag: "Browse" }
+  | { readonly _tag: "Confirm"; readonly leaf: Leaf; readonly prompt: string; confirm: boolean };
 
 const width = 280;
 const rowHeight = 32;
@@ -78,7 +81,9 @@ const root: Branch = {
 };
 
 const trail: { branch: Branch; at: number }[] = [{ branch: root, at: 0 }];
-let confirming: { leaf: Leaf; confirm: boolean } | null = null;
+let view: MenuView = { _tag: "Browse" };
+
+const hideMenu = host.hide().pipe(Effect.catchTag("HostError", (error) => host.log(`hide failed: ${error.message}`)));
 
 function level() {
   return trail[trail.length - 1];
@@ -88,8 +93,19 @@ function rows(state: Gary.State) {
   return level().branch.rows(state["sndrgrdn.menu"] ?? idle);
 }
 
+function clamp(index: number, count: number) {
+  return count <= 0 ? 0 : Math.max(0, Math.min(index, count - 1));
+}
+
+function parseRowIndex(raw: string, count: number) {
+  if (!/^\d+$/.test(raw)) return null;
+  const index = Number(raw);
+  return index >= 0 && index < count ? index : null;
+}
+
 function move(count: number, step: number) {
-  level().at = (level().at + step + count) % count;
+  if (count <= 0) return;
+  level().at = (clamp(level().at, count) + step + count) % count;
 }
 
 function back() {
@@ -97,7 +113,7 @@ function back() {
 }
 
 function run(leaf: Leaf) {
-  confirming = null;
+  view = { _tag: "Browse" };
   return host.call("run", leaf.command).pipe(
     Effect.andThen(leaf.stay ? Effect.void : host.hide()),
     Effect.catchTag("HostError", (error) => host.log(`${leaf.command} failed: ${error.message}`)),
@@ -107,14 +123,15 @@ function run(leaf: Leaf) {
 function activate(row: Row | undefined) {
   if (!row) return;
   if ("rows" in row) trail.push({ branch: row, at: 0 });
-  else if (row.confirm) confirming = { leaf: row, confirm: true };
+  else if (row.confirm) view = { _tag: "Confirm", leaf: row, prompt: row.confirm, confirm: true };
   else return run(row);
 }
 
 function answer(confirm: boolean) {
-  const leaf = confirming?.leaf;
-  confirming = null;
-  if (confirm && leaf) return run(leaf);
+  if (view._tag !== "Confirm") return;
+  const leaf = view.leaf;
+  view = { _tag: "Browse" };
+  if (confirm) return run(leaf);
 }
 
 function Item({ row, index, chosen, theme }: { row: Row; index: number; chosen: boolean; theme: Theme }) {
@@ -139,7 +156,7 @@ function Item({ row, index, chosen, theme }: { row: Row; index: number; chosen: 
 
 function Choice({ label, action, chosen, destructive, width, radius }: { label: string; action: string; chosen: boolean; destructive: boolean; width: number; radius: number }) {
   const color = destructive ? "bad" : "accent";
-  const idle = destructive ? "alpha(bad, 0.56)" : "alpha(foreground, 0.4)";
+  const idleBorder = destructive ? "alpha(bad, 0.56)" : "alpha(foreground, 0.4)";
   return (
     <row
       key={action}
@@ -147,7 +164,7 @@ function Choice({ label, action, chosen, destructive, width, radius }: { label: 
       height={rowHeight}
       radius={radius}
       align="center"
-      border={{ color: chosen ? color : idle }}
+      border={{ color: chosen ? color : idleBorder }}
       background={chosen ? (destructive ? "alpha(bad, 0.22)" : "hover") : undefined}
       action={action}
       hoverAction={`hover:${action}`}
@@ -159,22 +176,23 @@ function Choice({ label, action, chosen, destructive, width, radius }: { label: 
 
 function body(state: Gary.State): Gary.Node {
   const { spacing, radius } = state.theme;
-  if (confirming) {
+  if (view._tag === "Confirm") {
     const choice = (width - 5 * spacing.item) / 2;
     return (
       <column key="confirm" gap={spacing.item} padding={[0, spacing.item, spacing.item, spacing.item]}>
-        <text key="message" height={rowHeight}>{confirming.leaf.confirm ?? ""}</text>
+        <text key="message" height={rowHeight}>{view.prompt}</text>
         <row key="choices">
-          <Choice label="Cancel" action="cancel" chosen={!confirming.confirm} destructive={false} width={choice} radius={radius.control} />
-          <Choice label={confirming.leaf.label} action="confirm" chosen={confirming.confirm} destructive width={choice} radius={radius.control} />
+          <Choice label="Cancel" action="cancel" chosen={!view.confirm} destructive={false} width={choice} radius={radius.control} />
+          <Choice label={view.leaf.label} action="confirm" chosen={view.confirm} destructive width={choice} radius={radius.control} />
         </row>
       </column>
     );
   }
-  const at = level().at;
+  const list = rows(state);
+  const at = clamp(level().at, list.length);
   return (
     <column key={`rows:${trail.length}`} gap={0}>
-      {rows(state).map((row, index) => <Item row={row} index={index} chosen={index === at} theme={state.theme} />)}
+      {list.map((row, index) => <Item row={row} index={index} chosen={index === at} theme={state.theme} />)}
     </column>
   );
 }
@@ -183,7 +201,7 @@ export default {
   surface: { anchors: { top: true, bottom: true, left: true, right: true }, exclusionMode: "ignore", background: "backdrop" },
 
   render(state) {
-    const title = confirming ? confirming.leaf.label : level().branch.label;
+    const title = view._tag === "Confirm" ? view.leaf.label : level().branch.label;
     const { spacing } = state.theme;
     const screen = { width: state.display?.width ?? 1728, height: state.display?.height ?? 1117 };
     return (
@@ -191,7 +209,7 @@ export default {
         <row key="scrim" width={screen.width} height={screen.height} background="scrim" action="close" />
         <column key="menu" x={(screen.width - width) / 2} y={4 * Math.round(screen.height / 16)} width={width} padding={spacing.item} style="picker">
           <row key="header" height={rowHeight} padding={[0, spacing.item]}>
-            {(trail.length > 1 || confirming) && <text key="back" font="icon" fontSize={21} width={12} align="center" y={0.5} style="dim" action="back">{"\u{F0141}"}</text>}
+            {(trail.length > 1 || view._tag === "Confirm") && <text key="back" font="icon" fontSize={21} width={12} align="center" y={0.5} style="dim" action="back">{"\u{F0141}"}</text>}
             <text key="title" style="dim" fontSize={15}>{`${title}…`}</text>
           </row>
           <row key="divider" height={0}>
@@ -204,10 +222,10 @@ export default {
   },
 
   onKey(key, state) {
-    if (confirming) {
-      if (key === "left" || key === "right" || key === "tab" || key === "shift+tab") confirming.confirm = !confirming.confirm;
-      else if (key === "enter") return answer(confirming.confirm) ?? true;
-      else if (key === "escape" || key === "backspace") confirming = null;
+    if (view._tag === "Confirm") {
+      if (key === "left" || key === "right" || key === "tab" || key === "shift+tab") view.confirm = !view.confirm;
+      else if (key === "enter") return answer(view.confirm) ?? true;
+      else if (key === "escape" || key === "backspace") view = { _tag: "Browse" };
       else return false;
       return true;
     }
@@ -215,29 +233,36 @@ export default {
     if (key === "down" || key === "tab") move(list.length, 1);
     else if (key === "up" || key === "shift+tab") move(list.length, -1);
     else if (key === "home") level().at = 0;
-    else if (key === "end") level().at = list.length - 1;
-    else if (key === "enter" || key === "right") return activate(list[level().at]) ?? true;
+    else if (key === "end") level().at = Math.max(0, list.length - 1);
+    else if (key === "enter" || key === "right") return activate(list[clamp(level().at, list.length)]) ?? true;
     else if (key === "left" || key === "backspace") back();
     else return false;
     return true;
   },
 
   onAction(action, payload, state) {
-    if (action === "close") return host.hide();
+    if (action === "close") return hideMenu;
     if (action.startsWith("hover:") && payload === true) {
       const target = action.slice("hover:".length);
-      if (confirming) confirming.confirm = target === "confirm";
-      else level().at = Number(target);
+      if (view._tag === "Confirm") {
+        if (target === "confirm" || target === "cancel") view.confirm = target === "confirm";
+      } else {
+        const index = parseRowIndex(target, rows(state).length);
+        if (index !== null) level().at = index;
+      }
       return;
     }
     if (action === "back") {
-      if (confirming) confirming = null;
+      if (view._tag === "Confirm") view = { _tag: "Browse" };
       else back();
     } else if (action === "confirm" || action === "cancel") {
       return answer(action === "confirm");
-    } else if (action.startsWith("row:")) {
-      level().at = Number(action.slice(4));
-      return activate(rows(state)[level().at]);
+    } else if (action.startsWith("row:") && view._tag === "Browse") {
+      const list = rows(state);
+      const index = parseRowIndex(action.slice("row:".length), list.length);
+      if (index === null) return;
+      level().at = index;
+      return activate(list[index]);
     }
   },
 } satisfies Gary.Menu;

@@ -3,6 +3,7 @@ import type { Provider, Window } from "./topic";
 import { alarming, clock, duration, pace } from "./usage";
 
 type Theme = Gary.Theme;
+type View = "usage" | "choose";
 
 const width = 380;
 const heroHeight = 48;
@@ -21,14 +22,14 @@ const toggleHeight = 32;
 const switchWidth = 28;
 const switchHeight = 16;
 
-let choosing = false;
+let view: View = "usage";
 
 function percent(value: number) {
   return Math.round(Math.min(100, Math.max(0, value)));
 }
 
-function caption(providers: readonly Provider[]) {
-  if (choosing) return "Choose which agents to track";
+function caption(providers: readonly Provider[], view: View) {
+  if (view === "choose") return "Choose which agents to track";
   if (providers.length === 0) return "No agents tracked";
   const failed = providers.find((provider) => provider.problem);
   if (failed?.problem && providers.every((provider) => provider.problem)) return failed.problem.message;
@@ -170,10 +171,15 @@ function Toggle({ provider, theme }: { provider: Provider; theme: Theme }) {
   );
 }
 
+const callService = (method: string, ...args: string[]) =>
+  host.call(method, ...args).pipe(
+    Effect.catchTag("HostError", (error) => Effect.ignore(host.log(`${method} failed: ${error.message}`))),
+  );
+
 export default {
   surface: { attach: true, anchors: { top: true, right: true }, margins: { top: 4, right: 4 } },
 
-  effect: Effect.all([Effect.ignore(host.call("refreshIfStale")), Stream.runDrain(Stream.tick("1 minute"))], { concurrency: "unbounded", discard: true }),
+  effect: Effect.all([callService("refreshIfStale"), Stream.runDrain(Stream.tick("1 minute"))], { concurrency: "unbounded", discard: true }),
 
   render(state) {
     const { theme } = state;
@@ -181,13 +187,14 @@ export default {
     const all = state["sndrgrdn.agents"]?.providers ?? [];
     const providers = all.filter((provider) => provider.enabled);
     const now = Date.now();
+    const choosing = view === "choose";
     return (
       <column width={width} padding={[spacing.item, spacing.item, spacing.section, spacing.item]} gap={spacing.section}>
         <row key="hero" height={heroHeight} padding={[0, spacing.item]} gap={spacing.item}>
           <text key="glyph" fontSize={24} width={32} align="center" color="foreground">{"\u{F16A3}"}</text>
           <column key="labels" gap={0}>
             <text key="title" style="title">Agents</text>
-            <text key="caption" fontSize={11} color="dim">{caption(providers)}</text>
+            <text key="caption" fontSize={11} color="dim">{caption(providers, view)}</text>
           </column>
           <spacer />
           <row key="buttons" gap={spacing.item}>
@@ -210,8 +217,8 @@ export default {
   },
 
   onAction(action) {
-    if (action === "refresh") return Effect.ignore(host.call("refresh"));
-    if (action === "choose") return Effect.sync(() => void (choosing = !choosing));
-    if (action.startsWith("toggle:")) return Effect.ignore(host.call("toggle", action.slice("toggle:".length)));
+    if (action === "refresh") return callService("refresh");
+    if (action === "choose") return Effect.sync(() => { view = view === "choose" ? "usage" : "choose"; });
+    if (action.startsWith("toggle:")) return callService("toggle", action.slice("toggle:".length));
   },
 } satisfies Gary.Menu;

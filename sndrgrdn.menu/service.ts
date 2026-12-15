@@ -1,12 +1,13 @@
 import { Effect, Schema, host } from "gary:effect";
-import type { HostError } from "gary:effect";
+import type { HostError, Scope } from "gary:effect";
 import type { Topic } from "./topic";
 
 class MenuError extends Schema.TaggedError<MenuError>()("MenuError", { message: Schema.String }) {}
 
-const ThemeReply = Schema.fromJsonString(Schema.Struct({ error: Schema.optional(Schema.String) }));
+const ThemeReply = Schema.Struct({ error: Schema.optional(Schema.String) });
 
 let status: Topic = { recording: false, awake: false };
+let pluginScope: Scope.Scope | undefined;
 
 function publish(next: Partial<Topic>) {
   return Effect.suspend(() => {
@@ -15,8 +16,11 @@ function publish(next: Partial<Topic>) {
   });
 }
 
-function desktop(name: string, extension: string) {
-  const now = new Date();
+function forkInPlugin<A, E>(effect: Effect.Effect<A, E>) {
+  return Effect.suspend(() => Effect.asVoid(pluginScope ? Effect.forkIn(effect, pluginScope) : Effect.forkDetach(effect)));
+}
+
+function desktopPath(name: string, extension: string, now: Date) {
   const two = (value: number) => String(value).padStart(2, "0");
   const date = `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
   return `~/Desktop/${name} ${date} at ${two(now.getHours())}.${two(now.getMinutes())}.${two(now.getSeconds())}.${extension}`;
@@ -27,16 +31,20 @@ function preview(text: string) {
   return line.length > 120 ? `${line.slice(0, 119)}…` : line;
 }
 
-function open(target: string) {
-  return Effect.asVoid(host.exec(["/usr/bin/open", target]));
-}
+const open = Effect.fn("Menu.open")(function* (target: string) {
+  const result = yield* host.exec(["/usr/bin/open", target]);
+  if (result.status !== 0) {
+    return yield* new MenuError({ message: (result.stderr || result.stdout).trim() || `open exited with status ${result.status}` });
+  }
+});
 
-function toast(card: Gary.Toast, onClick: Effect.Effect<void, unknown> = Effect.void) {
-  return host.toast(card).pipe(
-    Effect.flatMap((outcome) => (outcome === "clicked" ? onClick : Effect.void)),
-    Effect.catch(() => Effect.void),
-    Effect.forkDetach,
-    Effect.asVoid,
+function toast(card: Gary.Toast, onClick: Effect.Effect<void, HostError | MenuError> = Effect.void) {
+  return forkInPlugin(
+    host.toast(card).pipe(
+      Effect.flatMap((outcome) => (outcome === "clicked" ? onClick : Effect.void)),
+      Effect.catch((error) => host.log(`toast failed: ${error.message}`)),
+      Effect.ignore,
+    ),
   );
 }
 
@@ -48,13 +56,15 @@ const mainDisplay: Gary.ScreenArea = { display: null };
 
 const screenshot = Effect.fn("Menu.screenshot")(function* (area: Gary.ScreenArea | null) {
   if (!area) return;
-  const path = yield* host.screen.capture(area, { path: desktop("Screenshot", "png"), clipboard: true });
+  const now = yield* Effect.sync(() => new Date());
+  const path = yield* host.screen.capture(area, { path: desktopPath("Screenshot", "png", now), clipboard: true });
   yield* toast({ title: "Screenshot copied", body: "Saved to the Desktop", glyph: "\u{F0E51}", font: "icon" }, open(path));
 });
 
 const record = Effect.fn("Menu.record")(function* (area: Gary.ScreenArea | null, audio: boolean) {
   if (!area) return;
-  yield* host.screen.record(area, desktop("Screen Recording", "mov"), { audio });
+  const now = yield* Effect.sync(() => new Date());
+  yield* host.screen.record(area, desktopPath("Screen Recording", "mov", now), { audio });
   yield* publish({ recording: true });
   yield* toast({ title: "Recording", body: "Stop it from the menu", glyph: "\u{F0EC3}", font: "icon" });
 });
@@ -91,13 +101,12 @@ const readCode = Effect.gen(function* () {
   yield* toast({ title: "QR code copied", glyph: "\u{F0433}", font: "icon" });
 });
 
-const theme = Effect.fn("Menu.theme")(function* (...args: string[]) {
-  const result = yield* host.exec(["gary", "call", "sndrgrdn.theme", ...args]);
-  if (result.status !== 0) return yield* new MenuError({ message: (result.stderr || result.stdout).trim() });
-  const reply = yield* Schema.decodeUnknownEffect(ThemeReply)(result.stdout).pipe(
-    Effect.mapError(() => new MenuError({ message: `Theme replied ${result.stdout.trim()}` })),
+const theme = Effect.fn("Menu.theme")(function* (method: string, ...args: string[]) {
+  const reply = yield* host.call({ plugin: "sndrgrdn.theme" }, method, ...args);
+  const parsed = yield* Schema.decodeUnknownEffect(ThemeReply)(reply ?? {}).pipe(
+    Effect.mapError(() => new MenuError({ message: `Theme replied ${JSON.stringify(reply)}` })),
   );
-  if (reply.error) return yield* new MenuError({ message: reply.error });
+  if (parsed.error) return yield* new MenuError({ message: parsed.error });
 });
 
 const toggleAwake = Effect.gen(function* () {
@@ -143,22 +152,29 @@ function perform(name: Command) {
       host.log(`${name} failed: ${error.message}`),
       toast({ title: "Menu action failed", body: error.message, glyph: "\u{F002A}", font: "icon" }),
     )),
+    Effect.ignore,
   );
 }
 
+const start = Effect.gen(function* () {
+  pluginScope = yield* Effect.scope;
+  yield* publish({});
+}).pipe(Effect.catchTag("HostError", (error) => host.log(`startup publish failed: ${error.message}`)));
+
 export default {
-  effect: publish({}),
+  effect: start,
 
   onHotkey(id) {
-    if (id === "open") return host.toggle();
+    if (id === "open") {
+      return host.toggle().pipe(Effect.catchTag("HostError", (error) => host.log(`toggle failed: ${error.message}`)));
+    }
   },
 
   methods: {
     run(name = "") {
       if (!isCommand(name)) return Effect.fail(new MenuError({ message: `usage: run <${Object.keys(commands).join(" | ")}>` }));
-      Effect.runFork(perform(name));
-      return name;
+      return forkInPlugin(perform(name)).pipe(Effect.as(name));
     },
-    state: () => status,
+    state: () => Effect.sync(() => status),
   },
 } satisfies Gary.Service;

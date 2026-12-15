@@ -1,63 +1,95 @@
+import { Effect, host } from "gary:effect";
 import type { Entry } from "./topic";
 
 type Theme = Gary.Theme;
+type RowItem = { entry: Entry; preview: string };
 
 const width = 440;
 const rowHeight = 32;
 const visibleRows = 9;
-const opened = Date.now();
 const previewLength = 500;
 
-let entries: Entry[] = [];
-let previews: string[] = [];
+let items: readonly RowItem[] = [];
 let selected = 0;
 
-function summary(entry: Entry) {
+function summarize(entry: Entry): string {
   if ("image" in entry) return "";
-  const text = "text" in entry ? entry.text.trimStart().slice(0, 4 * previewLength) : entry.files.map((path) => path.slice(path.lastIndexOf("/") + 1)).join(", ");
-  return text.replace(/\s+/g, " ").trim().slice(0, previewLength);
+  const raw =
+    "text" in entry
+      ? entry.text.trimStart().slice(0, 4 * previewLength)
+      : entry.files.map((path) => path.slice(path.lastIndexOf("/") + 1)).join(", ");
+  return raw.replace(/\s+/g, " ").trim().slice(0, previewLength);
 }
 
-function age(copied: number) {
-  const minutes = Math.floor((opened - copied) / 60_000);
+function formatAge(copied: number, now: number): string {
+  const minutes = Math.floor((now - copied) / 60_000);
   if (minutes < 1) return "now";
   if (minutes < 60) return `${minutes}m`;
   if (minutes < 24 * 60) return `${Math.floor(minutes / 60)}h`;
   return `${Math.floor(minutes / (24 * 60))}d`;
 }
 
-function rowRadius({ radius, spacing }: Theme) {
+function rowRadius({ radius, spacing }: Theme): number {
   return Math.max(0, radius.surface - spacing.item);
 }
 
-function Preview({ entry, text, chosen, theme }: { entry: Entry; text: string; chosen: boolean; theme: Theme }) {
-  if ("image" in entry) return <image key="image" path={entry.image} width={48} height={24} fit="fill" radius={rowRadius(theme)} clip />;
+function clampSelection(index: number, count: number): number {
+  return Math.max(0, Math.min(index, count - 1));
+}
+
+function parseIndex(raw: string | undefined, count: number): number | null {
+  if (!raw) return null;
+  const index = Number(raw);
+  return Number.isInteger(index) && index >= 0 && index < count ? index : null;
+}
+
+const paste = Effect.fn("ClipboardMenu.paste")(function* (index: number) {
+  const item = items[index];
+  if (!item) return;
+  yield* host.call("paste", String(item.entry.copied));
+  yield* host.hide();
+}, Effect.catchTag("HostError", () => host.hide()));
+
+const remove = Effect.fn("ClipboardMenu.remove")(function* (index: number) {
+  const item = items[index];
+  if (!item) return;
+  yield* host.call("remove", String(item.entry.copied));
+}, Effect.catchTag("HostError", (error) => host.log(`remove failed: ${error.message}`)));
+
+function Preview({ item, chosen, theme }: { item: RowItem; chosen: boolean; theme: Theme }) {
+  if ("image" in item.entry) {
+    return <image key="image" path={item.entry.image} width={48} height={24} fit="fill" radius={rowRadius(theme)} clip />;
+  }
   return (
     <row key="text">
-      {"files" in entry && <text key="icon" font="icon" fontSize={15} y={0.5} color={chosen ? "accent" : "dim"}>{"\u{F0224}"}</text>}
-      <text key="text" lines={1} color={chosen ? "accent" : "foreground"}>{text}</text>
+      {"files" in item.entry && (
+        <text key="icon" font="icon" fontSize={15} y={0.5} color={chosen ? "accent" : "dim"}>
+          {"\u{F0224}"}
+        </text>
+      )}
+      <text key="text" lines={1} color={chosen ? "accent" : "foreground"}>
+        {item.preview}
+      </text>
     </row>
   );
 }
 
-function paste(index: number) {
-  const entry = entries[index];
-  if (!entry) return;
-  host.call("paste", String(entry.copied)).catch((error) => host.log(`paste failed: ${error}`));
-  host.hide();
-}
-
-function remove(index: number) {
-  const entry = entries[index];
-  if (!entry) return;
-  host.call("remove", String(entry.copied)).catch((error) => host.log(`remove failed: ${error}`));
-}
-
-function row(entry: Entry, index: number, theme: Theme) {
-  const chosen = index === selected;
+function EntryRow({
+  item,
+  index,
+  chosen,
+  now,
+  theme,
+}: {
+  item: RowItem;
+  index: number;
+  chosen: boolean;
+  now: number;
+  theme: Theme;
+}) {
   return (
     <row
-      key={String(entry.copied)}
+      key={String(item.entry.copied)}
       height={rowHeight}
       padding={[0, theme.spacing.item]}
       radius={rowRadius(theme)}
@@ -66,9 +98,11 @@ function row(entry: Entry, index: number, theme: Theme) {
       rightAction={`remove:${index}`}
       hoverAction={`hover:${index}`}
     >
-      <Preview entry={entry} text={previews[index]} chosen={chosen} theme={theme} />
+      <Preview item={item} chosen={chosen} theme={theme} />
       <spacer key="gap" />
-      <text key="age" style="dim">{age(entry.copied)}</text>
+      <text key="age" style="dim">
+        {formatAge(item.entry.copied, now)}
+      </text>
     </row>
   );
 }
@@ -78,16 +112,17 @@ export default {
 
   onTopic({ topic, value }) {
     if (topic !== "sndrgrdn.clipboard") return;
-    entries = value;
-    previews = entries.map(summary);
-    selected = Math.max(0, Math.min(selected, entries.length - 1));
+    items = value.map((entry) => ({ entry, preview: summarize(entry) }));
+    selected = clampSelection(selected, items.length);
   },
 
   render(state) {
     const { spacing } = state.theme;
     const screen = { width: state.display?.width ?? 1728, height: state.display?.height ?? 1117 };
-    const listHeight = Math.min(Math.max(entries.length, 1), visibleRows) * rowHeight;
+    const listHeight = Math.min(Math.max(items.length, 1), visibleRows) * rowHeight;
     const height = 3 * spacing.item + rowHeight + listHeight;
+    const now = Date.now();
+    const current = items[selected];
     return (
       <stack key="backdrop" width={screen.width} height={screen.height}>
         <row key="scrim" width={screen.width} height={screen.height} background="scrim" action="close" />
@@ -102,20 +137,30 @@ export default {
           style="picker"
         >
           <row key="header" height={rowHeight} padding={[0, spacing.item]}>
-            <text key="title" style="dim" fontSize={15}>Clipboard</text>
+            <text key="title" style="dim" fontSize={15}>
+              Clipboard
+            </text>
             <spacer key="gap" />
-            <text key="hotkey" style="dim">⌘⇧V</text>
+            <text key="hotkey" style="dim">
+              ⌘⇧V
+            </text>
           </row>
           <row key="divider" height={0}>
             <row key="line" height={1} width={width - 2 * spacing.item} background="border" />
           </row>
           <column key="list" height={listHeight + spacing.item} padding={[spacing.item, 0, 0, 0]}>
-            {entries.length ? (
-              <scroll key="entries" height={listHeight} reveal={String(entries[selected]?.copied)}>
-                <column key="rows" gap={0}>{entries.map((entry, index) => row(entry, index, state.theme))}</column>
+            {items.length ? (
+              <scroll key="entries" height={listHeight} reveal={current ? String(current.entry.copied) : undefined}>
+                <column key="rows" gap={0}>
+                  {items.map((item, index) => (
+                    <EntryRow item={item} index={index} chosen={index === selected} now={now} theme={state.theme} />
+                  ))}
+                </column>
               </scroll>
             ) : (
-              <text key="empty" style="dim" height={rowHeight} padding={[0, spacing.item]}>Nothing copied yet</text>
+              <text key="empty" style="dim" height={rowHeight} padding={[0, spacing.item]}>
+                Nothing copied yet
+              </text>
             )}
           </column>
         </column>
@@ -124,19 +169,21 @@ export default {
   },
 
   onKey(key) {
-    if (key === "up") selected = Math.max(0, selected - 1);
-    else if (key === "down") selected = Math.max(0, Math.min(entries.length - 1, selected + 1));
-    else if (key === "enter") paste(selected);
-    else if (key === "backspace" || key === "delete") remove(selected);
+    if (key === "up") selected = clampSelection(selected - 1, items.length);
+    else if (key === "down") selected = clampSelection(selected + 1, items.length);
+    else if (key === "enter") return paste(selected);
+    else if (key === "backspace" || key === "delete") return remove(selected);
     else return false;
     return true;
   },
 
   onAction(action, payload) {
-    const [verb, index] = action.split(":");
-    if (verb === "close") host.hide();
-    else if (verb === "hover" && payload === true) selected = Number(index);
-    else if (verb === "paste") paste(Number(index));
-    else if (verb === "remove") remove(Number(index));
+    const [verb, rawIndex] = action.split(":");
+    if (verb === "close") return Effect.ignore(host.hide());
+    const index = parseIndex(rawIndex, items.length);
+    if (index === null) return;
+    if (verb === "hover" && payload === true) selected = index;
+    else if (verb === "paste") return paste(index);
+    else if (verb === "remove") return remove(index);
   },
 } satisfies Gary.Menu;

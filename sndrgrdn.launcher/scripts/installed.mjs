@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const plugin = fileURLToPath(new URL("..", import.meta.url));
-const { paneTitles, scanPanes } = await import(join(plugin, "panes.ts"));
+const { parsePanes, scanPanes } = await import(join(plugin, "panes.ts"));
 
 export function installedApps() {
   const roots = ["/Applications", "/System/Applications", join(homedir(), "Applications")].filter(existsSync);
@@ -24,12 +24,5 @@ export function installedApps() {
 }
 
 export function settingsPanes() {
-  return execFileSync(scanPanes[0], scanPanes.slice(1))
-    .toString()
-    .split("\n")
-    .filter((line) => line)
-    .map((line) => {
-      const [id, title] = line.split("\t");
-      return { id, title: paneTitles[id] ?? title };
-    });
+  return parsePanes(execFileSync(scanPanes[0], scanPanes.slice(1)).toString());
 }

@@ -1,4 +1,4 @@
-import { host } from "gary:effect";
+import { Effect, host } from "gary:effect";
 
 export default {
   render() {
@@ -6,6 +6,6 @@ export default {
   },
 
   onAction() {
-    return host.toggle();
+    return host.toggle().pipe(Effect.catchTag("HostError", (error) => host.log(`toggle failed: ${error.message}`)));
   },
 } satisfies Gary.BarWidget;
