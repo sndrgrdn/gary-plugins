@@ -98,17 +98,21 @@ const heliumRemove = Effect.fn("Helium.remove")(function* () {
   ].join("\n"));
 });
 
-let busy = false;
+type HeliumOperation =
+  | { readonly _tag: "Idle" }
+  | { readonly _tag: "Running"; readonly word: "setup" | "remove" };
+
+let operation: HeliumOperation = { _tag: "Idle" };
 
 export const heliumCommand = Effect.fn("Helium.command")(function* (word: string, lifetime: Scope.Scope) {
   if (word !== "status" && word !== "setup" && word !== "remove") return { message: "usage: helium [status | setup | remove]" };
   if (word === "status") return heliumReport(yield* heliumStatus());
-  if (busy) return { message: "Helium is already changing. Approve the password prompt." };
-  busy = true;
+  if (operation._tag === "Running") return { message: "Helium is already changing. Approve the password prompt." };
+  operation = { _tag: "Running", word };
   yield* Effect.asVoid(Effect.forkIn((word === "setup" ? heliumSetup() : heliumRemove()).pipe(
     Effect.tap(() => Effect.flatMap(heliumStatus(), (status) => log(`helium ${word}: ${heliumReport(status).message}`))),
     Effect.catch((error) => log(`helium ${word} failed: ${error.message}`)),
-    Effect.ensuring(Effect.sync(() => { busy = false; })),
+    Effect.ensuring(Effect.sync(() => { operation = { _tag: "Idle" }; })),
   ), lifetime));
   return { message: `Approve the password prompt to ${word === "setup" ? "install" : "remove"} the Helium helper.` };
 });
