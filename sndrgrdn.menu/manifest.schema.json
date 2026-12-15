@@ -14,9 +14,10 @@
     "bar" : {
       "enum" : [
         "left",
+        "centerBegin",
         "center",
-        "right",
-        "notchLeft"
+        "centerEnd",
+        "right"
       ]
     },
     "entryPoints" : {

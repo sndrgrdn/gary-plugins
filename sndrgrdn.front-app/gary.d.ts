@@ -1,7 +1,7 @@
 declare namespace Gary {
   type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
   type Kind = "bar-widget" | "bar" | "panel" | "overlay" | "menu" | "service";
-  type Key = "backspace" | "delete" | "down" | "end" | "enter" | "escape" | "home" | "left" | "pagedown" | "pageup" | "right" | "tab" | "up" | (string & {});
+  type Key = "left" | "right" | "down" | "up" | "enter" | "escape" | "tab" | "backspace" | "delete" | "home" | "end" | "pageup" | "pagedown" | "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" | "f13" | "f14" | "f15" | "f16" | "f17" | "f18" | "f19" | "f20" | (string & {});
   type ScrollEvent = {
     x: number;
     y: number;
@@ -177,8 +177,8 @@ declare namespace Gary {
     radius: { control: number; surface: number };
   }
   interface Topics {
-    "sndrgrdn.dinky": import("../sndrgrdn.dinky/topic").Topic;
     "sndrgrdn.wm": import("../sndrgrdn.wm/topic").Topic;
+    "sndrgrdn.dinky": import("../sndrgrdn.dinky/topic").Topic;
   }
   interface State extends Partial<Topics> {
     settings: { [key: string]: Json };
@@ -250,14 +250,27 @@ declare function setTimeout(callback: (...args: any[]) => void, ms?: number, ...
 declare function setInterval(callback: (...args: any[]) => void, ms?: number, ...args: any[]): number;
 declare function clearTimeout(id?: number): void;
 declare function clearInterval(id?: number): void;
+declare class TextEncoder {
+  readonly encoding: "utf-8";
+  encode(input?: string): Uint8Array;
+}
+declare class TextDecoder {
+  constructor(label?: "utf-8", options?: { fatal?: boolean });
+  readonly encoding: "utf-8";
+  readonly fatal: boolean;
+  decode(input?: ArrayBuffer | ArrayBufferView): string;
+}
 declare namespace Gary {
   interface Host {
     readFile(path: string): string;
     writeFile(path: string, text: string): null;
-    mkdir(path: string): null;
+    mkdir(path: string): boolean;
     remove(path: string): boolean;
     list(path: string): FileEntry[];
-    watchFile(path: string, callback: (text: string | null) => void): void;
+    watchFile(path: string, callback: (text: string | null) => void): WatchFileApi;
+    lockFile(path: string): Promise<LockFileApi>;
   }
-  type FileEntry = { name: string; type: "file" | "directory" | "link" | "other"; size: number }
+  interface WatchFileApi { stop(): void }
+  interface LockFileApi { release(): void }
+  type FileEntry = { name: string; type: "file" | "directory" | "link" | "other"; size: number; modified: number }
 }

@@ -1,7 +1,7 @@
 declare namespace Gary {
   type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
   type Kind = "bar-widget" | "bar" | "panel" | "overlay" | "menu" | "service";
-  type Key = "backspace" | "delete" | "down" | "end" | "enter" | "escape" | "home" | "left" | "pagedown" | "pageup" | "right" | "tab" | "up" | (string & {});
+  type Key = "left" | "right" | "down" | "up" | "enter" | "escape" | "tab" | "backspace" | "delete" | "home" | "end" | "pageup" | "pagedown" | "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" | "f13" | "f14" | "f15" | "f16" | "f17" | "f18" | "f19" | "f20" | (string & {});
   type ScrollEvent = {
     x: number;
     y: number;
@@ -249,6 +249,16 @@ declare function setTimeout(callback: (...args: any[]) => void, ms?: number, ...
 declare function setInterval(callback: (...args: any[]) => void, ms?: number, ...args: any[]): number;
 declare function clearTimeout(id?: number): void;
 declare function clearInterval(id?: number): void;
+declare class TextEncoder {
+  readonly encoding: "utf-8";
+  encode(input?: string): Uint8Array;
+}
+declare class TextDecoder {
+  constructor(label?: "utf-8", options?: { fatal?: boolean });
+  readonly encoding: "utf-8";
+  readonly fatal: boolean;
+  decode(input?: ArrayBuffer | ArrayBufferView): string;
+}
 declare namespace Gary {
   type Apps = { frontmost: App | null; running: App[] }
   type App = { app: string | null; name: string; pid: number; path: string | null; active: boolean; hidden: boolean }
@@ -277,9 +287,10 @@ declare namespace Gary {
 }
 declare namespace Gary {
   interface Host {
-    exec(argv: string[]): Promise<ExecResult>;
+    exec(argv: string[], options?: ExecOptions): Promise<ExecResult>;
     spawn(argv: string[], onLine: (line: string) => void): SpawnApi;
   }
+  type ExecOptions = { stdin?: string }
   type ExecResult = { status: number; stdout: string; stderr: string }
   interface SpawnApi { exited: Promise<SpawnExit>; stop(): void }
   type SpawnExit = { status: number; stderr: string }
@@ -289,9 +300,10 @@ declare namespace Gary {
   interface HotkeysApi { stop(): void }
 }
 declare namespace Gary {
+  type FetchOptions = { method?: string; headers?: { [name: string]: string }; body?: string }
   type FetchResponse = { status: number; text: string }
 }
-declare function fetch(url: string): Promise<Gary.FetchResponse>;
+declare function fetch(url: string, options?: Gary.FetchOptions): Promise<Gary.FetchResponse>;
 
 declare namespace Gary {
   interface Module {
@@ -318,6 +330,8 @@ declare module "gary:effect" {
     spawn(argv: string[]): S.Stream<string, HostError>;
     hotkeys(keys: string[]): S.Stream<string, HostError>;
     hyperkey(options?: { key?: string; shift?: boolean; tap?: string }): E.Effect<void, HostError, Sc.Scope>;
+    watchFile(path: string): S.Stream<string | null, HostError>;
+    lockFile(path: string): E.Effect<void, HostError, Sc.Scope>;
   }
   export const host: { readonly [K in keyof Gary.Host]: K extends keyof Scoped ? Scoped[K] : Lift<Gary.Host[K]> };
   export const fetch: typeof globalThis extends { fetch: infer F } ? Lift<F> : never;

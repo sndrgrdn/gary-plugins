@@ -1,7 +1,7 @@
 declare namespace Gary {
   type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
   type Kind = "bar-widget" | "bar" | "panel" | "overlay" | "menu" | "service";
-  type Key = "backspace" | "delete" | "down" | "end" | "enter" | "escape" | "home" | "left" | "pagedown" | "pageup" | "right" | "tab" | "up" | (string & {});
+  type Key = "left" | "right" | "down" | "up" | "enter" | "escape" | "tab" | "backspace" | "delete" | "home" | "end" | "pageup" | "pagedown" | "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" | "f13" | "f14" | "f15" | "f16" | "f17" | "f18" | "f19" | "f20" | (string & {});
   type ScrollEvent = {
     x: number;
     y: number;
@@ -249,6 +249,16 @@ declare function setTimeout(callback: (...args: any[]) => void, ms?: number, ...
 declare function setInterval(callback: (...args: any[]) => void, ms?: number, ...args: any[]): number;
 declare function clearTimeout(id?: number): void;
 declare function clearInterval(id?: number): void;
+declare class TextEncoder {
+  readonly encoding: "utf-8";
+  encode(input?: string): Uint8Array;
+}
+declare class TextDecoder {
+  constructor(label?: "utf-8", options?: { fatal?: boolean });
+  readonly encoding: "utf-8";
+  readonly fatal: boolean;
+  decode(input?: ArrayBuffer | ArrayBufferView): string;
+}
 declare namespace Gary {
   type AudioScope = "output" | "input";
   type Audio = {
@@ -257,7 +267,10 @@ declare namespace Gary {
     input: AudioDeviceState | null;
     microphone: { pid: number; app: string | null; bundleId: string | null }[];
     apps: AudioApp[];
+    equalizer: Equalizer | null;
   }
+  type EqualizerBand = { type: "peak" | "lowShelf" | "highShelf"; frequency: number; gain?: number; q?: number }
+  type Equalizer = { preamp?: number; bands: EqualizerBand[] }
   type AudioApp = { pid: number; name: string; bundleId: string | null; path: string | null; volume: number }
   type AudioDeviceSummary = { id: string; name: string; transport: string; output: boolean; input: boolean }
   type AudioDeviceState = { id: string; name: string; transport: string; volume: number | null; muted: boolean | null }
@@ -268,6 +281,7 @@ declare namespace Gary {
     setMuted(muted: boolean, scope?: AudioScope): null;
     setDefaultDevice(id: string, scope?: AudioScope): null;
     setAppVolume(pid: number, volume: number): Promise<null>;
+    setEqualizer(equalizer: Equalizer | null): Promise<null>;
     airplay(): Promise<AirPlayTarget[]>;
     selectAirPlay(name: string): Promise<null>;
   }
@@ -298,6 +312,8 @@ declare module "gary:effect" {
     spawn(argv: string[]): S.Stream<string, HostError>;
     hotkeys(keys: string[]): S.Stream<string, HostError>;
     hyperkey(options?: { key?: string; shift?: boolean; tap?: string }): E.Effect<void, HostError, Sc.Scope>;
+    watchFile(path: string): S.Stream<string | null, HostError>;
+    lockFile(path: string): E.Effect<void, HostError, Sc.Scope>;
   }
   export const host: { readonly [K in keyof Gary.Host]: K extends keyof Scoped ? Scoped[K] : Lift<Gary.Host[K]> };
   export const fetch: typeof globalThis extends { fetch: infer F } ? Lift<F> : never;
