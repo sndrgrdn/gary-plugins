@@ -16,7 +16,7 @@ export default {
             <text key="condition" fontSize={11} color="dim">{(weather ? `${weather.condition} · ${weather.place}` : "Loading forecast").toUpperCase()}</text>
           </column>
         </row>
-        {weather && (
+        {weather && weather.hours.length > 0 && (
           <chart
             key="chart"
             width={width - 2 * spacing.section}

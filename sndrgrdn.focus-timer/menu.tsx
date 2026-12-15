@@ -1,16 +1,11 @@
-import { Effect, host } from "gary:effect";
-import { format, left, ring, ticking } from "./countdown";
+import { call, format, left, progress, ring, ticking } from "./countdown";
 import type { Mode } from "./topic";
 
 const size = 128;
-const modes: [Mode, string][] = [
+const modes: readonly (readonly [Mode, string])[] = [
   ["focus", "Focus"],
   ["break", "Break"],
 ];
-
-function call(method: string, ...args: string[]) {
-  return host.call(method, ...args).pipe(Effect.catch((error) => host.log(`${method} failed: ${error.message}`)));
-}
 
 export default {
   surface: { attach: true, margins: { top: 4, right: 4 }, anchors: { top: true, right: true } },
@@ -32,7 +27,7 @@ export default {
             animation="smooth"
             paths={[
               { d: ring, stroke: "alpha(foreground, 0.15)", lineWidth: 1.5 },
-              { d: ring, stroke: "foreground", lineWidth: 1.5, cap: "round", trim: [0, session ? remaining / session.length : 0] },
+              { d: ring, stroke: "foreground", lineWidth: 1.5, cap: "round", trim: [0, progress(session, remaining)] },
             ]}
           />
           <text key="left" width={size} height={size} align="center" font="mono" fontSize={18} color={session ? "foreground" : "dim"}>

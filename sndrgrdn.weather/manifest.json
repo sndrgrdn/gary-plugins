@@ -6,6 +6,9 @@
   "version": "0.2.0",
   "kinds": ["bar-widget", "menu"],
   "entryPoints": { "bar-widget": "widget.tsx", "menu": "menu.tsx" },
-  "subscribes": ["session", "sndrgrdn.weather"],
+  "subscribes": {
+    "bar-widget": ["session"],
+    "menu": ["sndrgrdn.weather"]
+  },
   "uses": ["network"]
 }

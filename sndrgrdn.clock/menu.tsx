@@ -1,57 +1,107 @@
 import { Effect, Option, Schema, Stream, host, topic } from "gary:effect";
 
+type Agenda =
+  | { readonly status: "loading" }
+  | { readonly status: "unavailable"; readonly reason: string }
+  | { readonly status: "ready"; readonly events: readonly Gary.CalendarEvent[] };
+
 const weekdays = ["M", "T", "W", "T", "F", "S", "S"];
 const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const cell = 28;
 const cellGap = 4;
 const width = 7 * cell + 6 * cellGap;
 
+const CalendarEvent = Schema.Struct({
+  id: Schema.String,
+  calendar: Schema.String,
+  title: Schema.String,
+  start: Schema.Finite,
+  end: Schema.Finite,
+  allDay: Schema.Boolean,
+  location: Schema.NullOr(Schema.String),
+  color: Schema.String,
+});
+
 const Today = Schema.Struct({
   day: Schema.Finite,
-  events: Schema.Array(
-    Schema.Struct({
-      id: Schema.String,
-      calendar: Schema.String,
-      title: Schema.String,
-      start: Schema.Finite,
-      end: Schema.Finite,
-      allDay: Schema.Boolean,
-      location: Schema.NullOr(Schema.String),
-      color: Schema.String,
-    }),
-  ),
+  events: Schema.Array(CalendarEvent),
 });
-const stored = Option.getOrNull(Schema.decodeUnknownOption(Today)(Effect.runSync(host.storage.get("today"))));
 
 let offset = 0;
 let travel = 0;
-let events: readonly Gary.CalendarEvent[] | null = stored?.day === new Date().setHours(0, 0, 0, 0) ? stored.events : null;
-let reason: string | null = null;
+let agenda: Agenda = { status: "loading" };
 
-const fetchToday = Effect.fn("Clock.fetchToday")(
-  function* ([calendar, day]: [Gary.CalendarChange, Date]) {
-    if (!calendar.available) {
-      reason = calendar.reason ?? "Calendar is unavailable";
-      return;
-    }
-    const end = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1);
-    events = yield* host.calendar.events(day.getTime(), end.getTime());
-    reason = null;
-    yield* host.storage.set("today", { day: day.getTime(), events: [...events] });
-  },
-  Effect.catchTag("HostError", (error) => Effect.sync(() => void (reason = error.message))),
-);
-
-function startOfDay(clock: Gary.Clock) {
-  const now = new Date(clock.epoch);
+function startOfDay(epoch: number) {
+  const now = new Date(epoch);
   return new Date(now.getFullYear(), now.getMonth(), now.getDate());
 }
 
-function time(event: Gary.CalendarEvent) {
+const loadCachedToday = Effect.fn("Clock.loadCachedToday")(
+  function* () {
+    const stored = yield* host.storage.get("today");
+    const parsed = Schema.decodeUnknownOption(Today)(stored);
+    if (Option.isSome(parsed) && parsed.value.day === startOfDay(Date.now()).getTime()) {
+      agenda = { status: "ready", events: parsed.value.events };
+    }
+  },
+  Effect.catchTag("HostError", (error) => host.log(`failed to read cached events: ${error.message}`)),
+);
+
+const fetchToday = Effect.fn("Clock.fetchToday")(
+  function* ([calendar, day]: readonly [Gary.CalendarChange, Date]) {
+    if (!calendar.available) {
+      agenda = { status: "unavailable", reason: calendar.reason ?? "Calendar is unavailable" };
+      return;
+    }
+    const end = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1);
+    const events = yield* host.calendar.events(day.getTime(), end.getTime());
+    agenda = { status: "ready", events };
+    yield* host.storage
+      .set("today", { day: day.getTime(), events: [...events] })
+      .pipe(Effect.catchTag("HostError", (error) => host.log(`failed to cache events: ${error.message}`)));
+  },
+  Effect.catchTag("HostError", (error) =>
+    Effect.sync(() => {
+      agenda = { status: "unavailable", reason: error.message };
+    }),
+  ),
+);
+
+const syncToday = Effect.gen(function* () {
+  yield* loadCachedToday();
+  yield* Stream.zipLatestAll(
+    topic("calendar"),
+    topic("clock").pipe(
+      Stream.map((clock) => startOfDay(clock.epoch)),
+      Stream.changesWith((a, b) => a.getTime() === b.getTime()),
+    ),
+  ).pipe(Stream.runForEach(fetchToday));
+});
+
+function formatEventTime(event: Gary.CalendarEvent) {
   return event.allDay ? "all day" : new Date(event.start).toTimeString().slice(0, 5);
 }
 
-function day(date: Date, month: number, today: Date, radius: number): Gary.Node {
+function monthButton(action: "previous" | "next", glyph: string, radius: number): Gary.Node {
+  return (
+    <text
+      key={action}
+      font="icon"
+      fontSize={21}
+      style="dim"
+      action={action}
+      width={cell}
+      height={cell}
+      align="center"
+      radius={radius}
+      hovered={{ color: "foreground", background: "hover" }}
+    >
+      {glyph}
+    </text>
+  );
+}
+
+function dayCell(date: Date, month: number, today: Date, radius: number): Gary.Node {
   const current = date.toDateString() === today.toDateString();
   const weekend = date.getDay() === 0 || date.getDay() === 6;
   return (
@@ -70,29 +120,31 @@ function day(date: Date, month: number, today: Date, radius: number): Gary.Node 
   );
 }
 
-function agenda(): Gary.Node | null {
-  if (reason) return <text key="reason" style="dim" height={20}>{reason}</text>;
-  if (!events) return null;
-  if (events.length === 0) return <text key="none" style="dim" height={20}>No events today</text>;
-  return (
-    <column key="events" width={width}>
-      {events.map((event) => (
-        <row key={`${event.id}@${event.start}`} height={20}>
-          <text font="mono" color="dim" width={56}>{time(event)}</text>
-          <text>{event.title}</text>
-        </row>
-      ))}
-    </column>
-  );
+function renderAgenda(current: Agenda): Gary.Node | null {
+  switch (current.status) {
+    case "loading":
+      return null;
+    case "unavailable":
+      return <text key="reason" style="dim" height={20}>{current.reason}</text>;
+    case "ready":
+      if (current.events.length === 0) return <text key="none" style="dim" height={20}>No events today</text>;
+      return (
+        <column key="events" width={width}>
+          {current.events.map((event) => (
+            <row key={`${event.id}@${event.start}`} height={20}>
+              <text font="mono" color="dim" width={56}>{formatEventTime(event)}</text>
+              <text>{event.title}</text>
+            </row>
+          ))}
+        </column>
+      );
+  }
 }
 
 export default {
   surface: { attach: true, margins: { top: 4, right: 4 }, anchors: { top: true, right: true } },
 
-  effect: Stream.zipLatestAll(
-    topic("calendar"),
-    topic("clock").pipe(Stream.map(startOfDay), Stream.changesWith((a, b) => a.getTime() === b.getTime())),
-  ).pipe(Stream.runForEach(fetchToday)),
+  effect: syncToday,
 
   render(state) {
     const today = new Date(state.clock?.epoch ?? Date.now());
@@ -105,14 +157,14 @@ export default {
         <row key="header" width={width} gap={cellGap}>
           <text key="month" style="title" action="today">{months[first.getMonth()]} {first.getFullYear()}</text>
           <spacer />
-          <text key="previous" font="icon" fontSize={21} style="dim" action="previous" width={cell} height={cell} align="center" radius={radius.control} hovered={{ color: "foreground", background: "hover" }}>{"\u{F0141}"}</text>
-          <text key="next" font="icon" fontSize={21} style="dim" action="next" width={cell} height={cell} align="center" radius={radius.control} hovered={{ color: "foreground", background: "hover" }}>{"\u{F0142}"}</text>
+          {monthButton("previous", "\u{F0141}", radius.control)}
+          {monthButton("next", "\u{F0142}", radius.control)}
         </row>
         <grid key="grid" columns={7} gap={cellGap} align="center">
           {weekdays.map((name, index) => <text key={`w${index}`} style="dim" width={cell} height={16} align="center">{name}</text>)}
-          {dates.map((date) => day(date, first.getMonth(), today, radius.control))}
+          {dates.map((date) => dayCell(date, first.getMonth(), today, radius.control))}
         </grid>
-        {agenda()}
+        {renderAgenda(agenda)}
       </column>
     );
   },

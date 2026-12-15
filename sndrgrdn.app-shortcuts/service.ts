@@ -7,6 +7,9 @@ export default {
     const { shortcuts } = yield* Schema.decodeUnknownEffect(Settings)(settings);
     const open = (keys: string) =>
       host.apps.activate(shortcuts[keys]).pipe(Effect.catchTag("HostError", (error) => host.log(`${keys}: ${error.message}`)));
-    yield* host.hotkeys(Object.keys(shortcuts)).pipe(Stream.mapEffect(open, { concurrency: "unbounded" }), Stream.runDrain);
+    yield* host.hotkeys(Object.keys(shortcuts)).pipe(
+      Stream.mapEffect(open, { concurrency: "unbounded", unordered: true }),
+      Stream.runDrain,
+    );
   }),
 } satisfies Gary.Service;

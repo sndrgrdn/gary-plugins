@@ -1,5 +1,5 @@
-import { Effect, host } from "gary:effect";
-import { format, left, ring, ticking } from "./countdown";
+import { host } from "gary:effect";
+import { call, format, left, progress, ring, ticking } from "./countdown";
 
 const pointsPerStep = 24;
 const slot = 20;
@@ -12,9 +12,9 @@ export default {
 
   render(state) {
     const session = state["sndrgrdn.focus-timer"]?.session;
-    const now = Date.now();
+    const remaining = session ? left(session, Date.now()) : 0;
     const paths: Gary.Shape["paths"] = [{ d: ring, stroke: "alpha(foreground, 0.25)", lineWidth: 4 }];
-    if (session) paths.push({ d: ring, stroke: "foreground", lineWidth: 4, cap: "round", trim: [0, left(session, now) / session.length] });
+    if (session) paths.push({ d: ring, stroke: "foreground", lineWidth: 4, cap: "round", trim: [0, progress(session, remaining)] });
     return (
       <row
         gap={4}
@@ -25,7 +25,7 @@ export default {
         <row key="ring" width={slot} align="center">
           <shape key="shape" width={ringSize} height={ringSize} viewBox={[24, 24]} paths={paths} />
         </row>
-        {session && <text key="left">{format(left(session, now))}</text>}
+        {session && <text key="left">{format(remaining)}</text>}
       </row>
     );
   },
@@ -40,6 +40,6 @@ export default {
     travel += event.precise ? event.y / pointsPerStep : Math.sign(event.y);
     const steps = Math.trunc(travel);
     travel -= steps;
-    if (steps) return host.call("add", String(steps * 5)).pipe(Effect.catch((error) => host.log(`add failed: ${error.message}`)));
+    if (steps) return call("add", String(steps * 5));
   },
 } satisfies Gary.BarWidget;

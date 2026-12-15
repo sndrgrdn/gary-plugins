@@ -1,3 +1,5 @@
+import { host } from "gary:effect";
+
 const days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -19,10 +21,10 @@ const tokens: Record<string, (date: Date) => string | number> = {
   a: (date) => (date.getHours() < 12 ? "AM" : "PM"),
 };
 
+const tokenPattern = new RegExp(`'([^']*)'|${Object.keys(tokens).join("|")}`, "g");
+
 function format(pattern: string, date: Date) {
-  return pattern.replace(/'([^']*)'|dddd|ddd|dd|d|MMMM|MMM|MM|M|yyyy|HH|H|h|mm|a/g, (token, quoted?: string) =>
-    String(quoted ?? tokens[token](date)),
-  );
+  return pattern.replace(tokenPattern, (token, quoted?: string) => String(quoted ?? tokens[token](date)));
 }
 
 export default {
@@ -40,6 +42,6 @@ export default {
   },
 
   onAction(action) {
-    if (action === "toggle") host.toggle();
+    if (action === "toggle") return host.toggle();
   },
 } satisfies Gary.BarWidget;

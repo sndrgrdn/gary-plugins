@@ -23,6 +23,13 @@ export default {
   },
 
   onAction(action) {
-    Effect.runFork(host.exec(["dinky", "workspace", action]));
+    return host.exec(["dinky", "workspace", action]).pipe(
+      Effect.andThen((result) =>
+        result.status === 0
+          ? Effect.void
+          : host.log(`dinky workspace ${action} failed: ${(result.stderr || result.stdout).trim() || `exit ${result.status}`}`),
+      ),
+      Effect.catchTag("HostError", (error) => Effect.ignore(host.log(`dinky workspace ${action} failed: ${error.message}`))),
+    );
   },
 } satisfies Gary.BarWidget;
