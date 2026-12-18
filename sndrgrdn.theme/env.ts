@@ -21,9 +21,7 @@ export function makePaths(home: string) {
   const support = `${home}/Library/Application Support/Gary/theme`;
   return {
     support,
-    omarchy: `${support}/omarchy`,
-    backgrounds: `${support}/backgrounds`,
-    officialThemes: `${support}/omarchy/themes`,
+    pristineThemes: `${support}/pristine`,
     userThemes: `${home}/.config/gary/themes`,
     current: `${support}/current`,
     next: `${support}/next`,

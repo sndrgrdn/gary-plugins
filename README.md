@@ -25,7 +25,7 @@ These are Sander's plugins for [Gary](https://github.com/sndrgrdn/gary), a macOS
 - [`sndrgrdn.osd`](sndrgrdn.osd) takes over the volume and brightness keys and shows the level on a card near the bottom of the screen, like Omarchy's on-screen display.
 - [`sndrgrdn.power`](sndrgrdn.power) shows the battery level in the bar, and opens a panel with the battery's health, cycles, time left and charge rate, and CPU and memory use, like Omarchy's power panel.
 - [`sndrgrdn.system-load`](sndrgrdn.system-load) shows CPU use over the last minute as a sparkline in the bar, with the current memory use.
-- [`sndrgrdn.theme`](sndrgrdn.theme) switches between the Omarchy themes of [theme-switcher](https://github.com/sndrgrdn/theme-switcher) from a menu, and applies the theme to Gary, the wallpaper, and several apps.
+- [`sndrgrdn.theme`](sndrgrdn.theme) switches between the [Pristine](https://github.com/bjarneo/pristine) themes from a menu, and applies the theme to Gary, the wallpaper, and several apps.
 - [`sndrgrdn.tray`](sndrgrdn.tray) shows the menu bar icons of other apps in a drawer in the bar, and opens an app's menu when you click its icon.
 - [`sndrgrdn.weather`](sndrgrdn.weather) shows the weather from [Open-Meteo](https://open-meteo.com) in the bar, and opens a 12-hour forecast when you click it. It shows Leeuwarden unless you set `latitude` and `longitude` in its settings.
 

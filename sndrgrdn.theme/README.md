@@ -42,16 +42,16 @@ Superego is themed the same way: the plugin publishes `omarchy.json` in `~/.supe
 
 ## Themes
 
-The plugin downloads the official Omarchy themes into `~/Library/Application Support/Gary/theme/omarchy` and their wallpapers from `omacom/omarchy-themes-backgrounds` into `~/Library/Application Support/Gary/theme/backgrounds`. Put your own themes in `~/.config/gary/themes`, using the same layout as an Omarchy theme. On first start it moves the data from the old `Theme Switcher` folders into these Gary ones.
+The plugin downloads all 48 [Pristine](https://github.com/bjarneo/pristine) themes from bjarneo's latest `omarchy-*-theme` repositories into `~/Library/Application Support/Gary/theme/pristine`, with each theme's colors, preview and wallpapers, skipping the intro videos. Ids keep the repository version, such as `gruvbox-v2` and `tokyo-night-v3`, while names drop it, so the picker shows Gruvbox and Tokyo Night. Themes without a preview image or wallpaper are left out. The old Omarchy themes and their shared background clone are removed on start. Put your own themes in `~/.config/gary/themes`, using the same layout as an Omarchy theme. On first start it moves the data from the old `Theme Switcher` folders into these Gary ones.
 
 ## Commands
 
 ```sh
 gary call sndrgrdn.theme list                  # every theme, marking the current one
 gary call sndrgrdn.theme current               # the current theme and wallpaper
-gary call sndrgrdn.theme set tokyo-night       # apply a theme
+gary call sndrgrdn.theme set "Tokyo Night"    # apply a theme by name or id
 gary call sndrgrdn.theme background previous   # or next
-gary call sndrgrdn.theme update                # download the latest Omarchy themes
+gary call sndrgrdn.theme update                # download the latest Pristine themes
 gary call sndrgrdn.theme picker                # open the picker
 gary call sndrgrdn.theme helium setup          # install the privileged helper for Helium
 gary call sndrgrdn.theme helium status         # check the helper

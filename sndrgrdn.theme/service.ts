@@ -3,7 +3,6 @@ import {
   ThemeError,
   appendLog,
   basename,
-  exists,
   list,
   makePaths,
   parseObject,
@@ -17,10 +16,12 @@ import {
   loadTheme,
   loadThemes,
   migrateLegacyPaths,
+  missingPristineThemes,
   normalizeThemeId,
+  prunePreviews,
+  removeLegacyOmarchy,
   saveState,
-  syncBackgrounds,
-  syncLibrary,
+  syncPristine,
   warmPreviews,
   type Theme,
 } from "./library";
@@ -200,7 +201,7 @@ const choose = Effect.fn("Theme.choose")(function* (rt: Runtime, name: string) {
 });
 
 const updateLibrary = Effect.fn("Theme.update")(function* (rt: Runtime) {
-  yield* enqueue(rt, syncLibrary(rt.env)).pipe(
+  yield* enqueue(rt, syncPristine(rt.env)).pipe(
     Effect.tapError((error) => lifted.log(`Update failed: ${error.message}`)),
     Effect.ensuring(
       reload(rt).pipe(
@@ -226,6 +227,7 @@ const initialize = Effect.fn("Theme.initialize")(function* () {
   const home = printenv.stdout.trim();
   const paths = makePaths(home);
   yield* migrateLegacyPaths(home, paths);
+  yield* removeLegacyOmarchy(paths);
   const searchPath = [
     "/opt/homebrew/bin",
     "/usr/local/bin",
@@ -245,6 +247,7 @@ const initialize = Effect.fn("Theme.initialize")(function* () {
   lifecycle = { _tag: "Ready", runtime: rt, activity: "idle" };
   const started = Date.now();
   yield* reload(rt);
+  yield* prunePreviews(paths, themes);
   yield* lifted.log(`loaded ${themes.length} themes in ${Date.now() - started} ms`);
   return rt;
 });
@@ -254,13 +257,20 @@ const start = Effect.gen(function* () {
   const { paths } = rt.env;
 
   if (!themes.length) yield* forkIn(rt, updateLibrary(rt).pipe(Effect.ignore));
-  if (themes.length && !exists(`${paths.backgrounds}/.git`)) {
+  const missingPristine = missingPristineThemes(paths);
+  if (themes.length && missingPristine.length) {
     yield* forkIn(
       rt,
-      syncBackgrounds(rt.env).pipe(
-        Effect.andThen(reload(rt)),
-        Effect.catch((error) => lifted.log(`backgrounds failed: ${error.message}`)),
-      ),
+      Effect.gen(function* () {
+        yield* syncPristine(rt.env, missingPristine);
+        yield* reload(rt);
+        yield* warmPreviews(
+          paths,
+          themes.filter((theme) => missingPristine.some(({ id }) => id === theme.id)),
+          previews,
+          publish.pipe(Effect.ignore),
+        );
+      }).pipe(Effect.catch((error) => lifted.log(`pristine themes failed: ${error.message}`))),
     );
   }
 

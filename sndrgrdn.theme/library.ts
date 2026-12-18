@@ -1,6 +1,7 @@
 import { Effect, Option, Schema, host as lifted } from "gary:effect";
 import { basename, dirname, exists, list, read, run, runLong, type Env, type Paths } from "./env";
 import { fnv1a, parsePalette, resolvePalette, type Mode, type Palette } from "./palette";
+import { pristineThemes, type PristineTheme } from "./pristine";
 
 export type Theme = {
   id: string;
@@ -23,10 +24,9 @@ const StateFile = Schema.Struct({
 const parseState = Schema.decodeUnknownOption(Schema.fromJsonString(StateFile));
 
 const imageExtensions = new Set(["jpg", "jpeg", "png", "gif", "bmp", "webp", "heic"]);
-const omarchyRepo = "https://github.com/omacom/omarchy.git";
-const omarchyBackgroundsRepo = "https://github.com/omacom/omarchy-themes-backgrounds.git";
 const previewSize = 1536;
 const encoder = new TextEncoder();
+const pristineNames = new Map(pristineThemes.map((theme) => [theme.id, theme.name]));
 
 function subdirectories(path: string) {
   return (list(path) ?? [])
@@ -52,7 +52,7 @@ function displayName(id: string) {
 }
 
 export function loadTheme(paths: Paths, id: string): Theme | null {
-  const directories = [paths.officialThemes, paths.userThemes]
+  const directories = [paths.pristineThemes, paths.userThemes]
     .map((root) => `${root}/${id}`)
     .map((directory) => ({ directory, entries: list(directory) }))
     .filter((each): each is { directory: string; entries: Gary.FileEntry[] } => each.entries !== null);
@@ -66,11 +66,10 @@ export function loadTheme(paths: Paths, id: string): Theme | null {
   const palette = resolvePalette(parsePalette(colors), lightMode);
 
   const backgrounds: Record<string, string> = {};
-  addBackgrounds(`${paths.backgrounds}/${id}`, backgrounds);
   for (const { directory } of directories) addBackgrounds(`${directory}/backgrounds`, backgrounds);
   return {
     id,
-    name: displayName(id),
+    name: pristineNames.get(id) ?? displayName(id),
     files,
     palette,
     mode: palette.mode === "light" ? "light" : "dark",
@@ -79,14 +78,22 @@ export function loadTheme(paths: Paths, id: string): Theme | null {
 }
 
 export function loadThemes(paths: Paths): Theme[] {
-  const ids = new Set([...subdirectories(paths.officialThemes), ...subdirectories(paths.userThemes)]);
-  return [...ids].sort().map((id) => loadTheme(paths, id)).filter((theme): theme is Theme => theme !== null);
+  const ids = new Set([...subdirectories(paths.pristineThemes), ...subdirectories(paths.userThemes)]);
+  return [...ids]
+    .sort()
+    .map((id) => loadTheme(paths, id))
+    .filter((theme): theme is Theme =>
+      theme !== null && (!!theme.files["preview.png"] || theme.backgrounds.length > 0),
+    );
 }
 
 export function normalizeThemeId(themes: readonly Theme[], name: string) {
-  const stripped = name.replace(/<[^>]+>/g, "");
+  const stripped = name.replace(/<[^>]+>/g, "").trim();
   if (themes.some((theme) => theme.id === stripped)) return stripped;
-  return stripped.toLowerCase().replace(/ /g, "-");
+  const folded = stripped.toLowerCase();
+  const byName = themes.find((theme) => theme.name.toLowerCase() === folded);
+  if (byName) return byName.id;
+  return folded.replace(/ /g, "-");
 }
 
 export function loadState(paths: Paths): ThemeState {
@@ -113,37 +120,71 @@ export const migrateLegacyPaths = Effect.fn("Theme.migrate")(function* (home: st
   yield* moveLegacyPath(`${home}/Library/Caches/sndrgrdn.theme/previews`, paths.previews);
 });
 
-export const syncBackgrounds = Effect.fn("Theme.syncBackgrounds")(function* (env: Env) {
-  const { paths } = env;
-  if (exists(`${paths.backgrounds}/.git`)) {
-    yield* Effect.ignore(run(env, "git", ["-C", paths.backgrounds, "remote", "set-url", "origin", omarchyBackgroundsRepo]));
-    yield* runLong(env, "git", ["-C", paths.backgrounds, "fetch", "--depth", "1", "origin", "HEAD"]);
-    yield* runLong(env, "git", ["-C", paths.backgrounds, "reset", "--hard", "FETCH_HEAD"]);
-  } else {
-    const staging = `${paths.support}/backgrounds.clone`;
-    yield* lifted.mkdir(paths.support);
-    yield* lifted.remove(staging);
-    yield* runLong(env, "git", ["clone", "--depth", "1", omarchyBackgroundsRepo, staging]);
-    yield* lifted.remove(paths.backgrounds);
-    yield* run(env, "mv", [staging, paths.backgrounds]);
+export const removeLegacyOmarchy = Effect.fn("Theme.removeLegacyOmarchy")(function* (paths: Paths) {
+  const legacy = [
+    `${paths.support}/omarchy`,
+    `${paths.support}/backgrounds`,
+    `${paths.support}/omarchy.clone`,
+    `${paths.support}/backgrounds.clone`,
+  ];
+  for (const path of legacy) {
+    if (!exists(path)) continue;
+    yield* lifted.remove(path);
+    yield* lifted.log(`removed ${path}`);
   }
 });
 
-export const syncLibrary = Effect.fn("Theme.syncLibrary")(function* (env: Env) {
-  const { paths } = env;
-  if (exists(`${paths.omarchy}/.git`)) {
-    yield* Effect.ignore(run(env, "git", ["-C", paths.omarchy, "remote", "set-url", "origin", omarchyRepo]));
-    yield* run(env, "git", ["-C", paths.omarchy, "fetch", "--depth", "1", "--filter=blob:none", "origin", "HEAD"]);
-    yield* run(env, "git", ["-C", paths.omarchy, "reset", "--hard", "FETCH_HEAD"]);
-  } else {
-    const staging = `${paths.support}/omarchy.clone`;
-    yield* lifted.mkdir(paths.support);
-    yield* lifted.remove(staging);
-    yield* run(env, "git", ["clone", "--depth", "1", "--filter=blob:none", "--sparse", omarchyRepo, staging]);
-    yield* run(env, "git", ["-C", staging, "sparse-checkout", "set", "themes"]);
-    yield* run(env, "mv", [staging, paths.omarchy]);
+export const prunePreviews = Effect.fn("Theme.prunePreviews")(function* (paths: Paths, themes: readonly Theme[]) {
+  if (!themes.length) return;
+  for (const entry of list(paths.previews) ?? []) {
+    const known = themes.some(
+      (theme) =>
+        entry.name.startsWith(`${theme.id}-`) && /^[0-9a-f]+\.jpg$/.test(entry.name.slice(theme.id.length + 1)),
+    );
+    if (!known) yield* lifted.remove(`${paths.previews}/${entry.name}`);
   }
-  yield* syncBackgrounds(env).pipe(Effect.catch((error) => lifted.log(`backgrounds failed: ${error.message}`)));
+});
+
+const pristineSparsePaths = ["/colors.toml", "/preview.png", "/backgrounds/*.webp"];
+
+export function missingPristineThemes(paths: Paths) {
+  return pristineThemes.filter(({ id }) => !exists(`${paths.pristineThemes}/${id}/colors.toml`));
+}
+
+const syncPristineTheme = Effect.fn("Theme.syncPristineTheme")(function* (env: Env, theme: PristineTheme) {
+  const { paths } = env;
+  const directory = `${paths.pristineThemes}/${theme.id}`;
+  if (exists(`${directory}/.git`)) {
+    yield* Effect.ignore(run(env, "git", ["-C", directory, "remote", "set-url", "origin", theme.repo]));
+    yield* run(env, "git", ["-C", directory, "fetch", "--depth", "1", "origin", "HEAD"]);
+    yield* run(env, "git", ["-C", directory, "reset", "--hard", "FETCH_HEAD"]);
+    yield* run(env, "git", ["-C", directory, "sparse-checkout", "set", "--no-cone", ...pristineSparsePaths]);
+    return;
+  }
+  const staging = `${paths.support}/pristine-${theme.id}.clone`;
+  yield* lifted.mkdir(paths.support);
+  yield* lifted.mkdir(paths.pristineThemes);
+  yield* lifted.remove(staging);
+  yield* runLong(env, "git", ["clone", "--depth", "1", "--filter=blob:none", "--sparse", theme.repo, staging]);
+  yield* run(env, "git", ["-C", staging, "sparse-checkout", "set", "--no-cone", ...pristineSparsePaths]);
+  yield* lifted.remove(directory);
+  yield* run(env, "mv", [staging, directory]);
+});
+
+export const syncPristine = Effect.fn("Theme.syncPristine")(function* (
+  env: Env,
+  themes: readonly PristineTheme[] = pristineThemes,
+) {
+  yield* lifted.mkdir(env.paths.support);
+  yield* lifted.mkdir(env.paths.pristineThemes);
+  yield* Effect.forEach(
+    themes,
+    (theme) =>
+      syncPristineTheme(env, theme).pipe(
+        Effect.catch((error) => lifted.log(`pristine ${theme.id} failed: ${error.message}`)),
+      ),
+    { concurrency: 4, discard: true },
+  );
 });
 
 export const warmPreviews = Effect.fn("Theme.warmPreviews")(function* (
